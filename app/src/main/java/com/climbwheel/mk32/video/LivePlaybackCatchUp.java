@@ -2,9 +2,9 @@ package com.climbwheel.mk32.video;
 
 /** Drains an RTSP media backlog without seeking or discarding H.264 reference frames. */
 final class LivePlaybackCatchUp {
-    static final long TARGET_BUFFER_MS = 180;
-    static final long START_BUFFER_MS = 300;
-    static final long START_HOLD_MS = 300;
+    static final long TARGET_BUFFER_MS = 100;
+    static final long START_BUFFER_MS = 180;
+    static final long START_HOLD_MS = 200;
     private static final long FAST_BUFFER_MS = 350;
 
     private boolean catchingUp;

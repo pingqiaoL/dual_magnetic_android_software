@@ -579,7 +579,7 @@ public final class DashboardView extends View {
     }
 
     private boolean isThicknessFresh(long nowMs) {
-        return roundRunning && lastThicknessDataMs > 0
+        return lastThicknessDataMs > 0
                 && nowMs >= lastThicknessDataMs
                 && nowMs - lastThicknessDataMs < THICKNESS_HOLD_MS;
     }

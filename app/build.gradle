@@ -10,8 +10,8 @@ android {
         applicationId 'com.climbwheel.mk32'
         minSdk 23
         targetSdk 33
-        versionCode 24
-        versionName '0.8.9'
+        versionCode 27
+        versionName '0.8.12'
 
         testInstrumentationRunner 'android.test.InstrumentationTestRunner'
     }

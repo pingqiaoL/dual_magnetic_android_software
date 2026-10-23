@@ -1,0 +1,46 @@
+package com.climbwheel.mk32.telemetry;
+
+import org.junit.Test;
+
+import static org.junit.Assert.assertArrayEquals;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
+
+public final class SiyiChannelProtocolTest {
+    @Test public void requestMatchesMk32ManualExample() {
+        assertArrayEquals(hex("55 66 01 01 00 00 00 42 02 B5 C0"),
+                SiyiChannelProtocol.requestChannels(2));
+    }
+
+    @Test public void parsesCapturedChannelFrameAfterNoise() {
+        byte[] captured = hex("FD 09 00 55 66 00 20 00 02 00 42 "
+                + "DC 05 DC 05 DC 05 DC 05 DC 05 DC 05 9E 07 9E 07 "
+                + "1A 04 1A 04 DC 05 DC 05 1A 04 1A 04 DC 05 DC 05 8D 84");
+        SiyiChannelProtocol parser = new SiyiChannelProtocol();
+        int[] channels = null;
+        for (byte value : captured) {
+            int[] next = parser.accept(value & 0xff);
+            if (next != null) channels = next;
+        }
+        assertEquals(16, channels.length);
+        assertEquals(1950, channels[SiyiChannelProtocol.SD_CHANNEL_INDEX]);
+    }
+
+    @Test public void rejectsCorruptedFrame() {
+        byte[] captured = hex("55 66 00 20 00 02 00 42 "
+                + "DC 05 DC 05 DC 05 DC 05 DC 05 DC 05 9E 07 9E 07 "
+                + "1A 04 1A 04 DC 05 DC 05 1A 04 1A 04 DC 05 DC 05 8D 84");
+        captured[12] ^= 1;
+        SiyiChannelProtocol parser = new SiyiChannelProtocol();
+        int[] channels = null;
+        for (byte value : captured) channels = parser.accept(value & 0xff);
+        assertNull(channels);
+    }
+
+    private static byte[] hex(String value) {
+        String[] parts = value.trim().split("\\s+");
+        byte[] out = new byte[parts.length];
+        for (int i = 0; i < parts.length; i++) out[i] = (byte) Integer.parseInt(parts[i], 16);
+        return out;
+    }
+}

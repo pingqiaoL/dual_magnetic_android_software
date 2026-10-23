@@ -25,6 +25,9 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
     private static final long RX_TIMEOUT_MS = 3500;
     private static final long COMMAND_RETRY_MS = 900;
     private static final int COMMAND_MAX_ATTEMPTS = 3;
+    private static final int SD_TOP_MIN = 1750;
+    private static final int CHANNEL_REQUEST_REPEATS = 3;
+    private static final long CHANNEL_REQUEST_SPACING_MS = 100;
 
     private final File device;
     private final Object outputLock = new Object();
@@ -35,6 +38,7 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
     private final AtomicLong transmittedBytes = new AtomicLong();
     private final AtomicLong parsedSnapshots = new AtomicLong();
     private final MavlinkTelemetryDecoder decoder = new MavlinkTelemetryDecoder(this);
+    private final SiyiChannelProtocol channelProtocol = new SiyiChannelProtocol();
     private ScheduledExecutorService executor;
     private volatile boolean running;
     private volatile long lastRxAt;
@@ -43,6 +47,9 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
     private FileOutputStream output;
     private PendingCommand pending;
     private boolean writeErrorReported;
+    private volatile boolean sdStateKnown;
+    private volatile boolean sdRun;
+    private volatile TelemetrySnapshot lastSnapshot;
 
     public MavlinkUartSource(String path) { device = new File(path); }
 
@@ -67,6 +74,10 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
         receivedBytes.set(0);
         transmittedBytes.set(0);
         parsedSnapshots.set(0);
+        channelProtocol.reset();
+        sdStateKnown = false;
+        sdRun = false;
+        lastSnapshot = null;
         running = true;
         writeErrorReported = false;
         executor = Executors.newScheduledThreadPool(2);
@@ -75,6 +86,11 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
                 0, 1, TimeUnit.SECONDS);
         executor.scheduleAtFixedRate(this::sendPing, 300, 2000, TimeUnit.MILLISECONDS);
         executor.scheduleAtFixedRate(this::checkPendingCommand, 200, 200, TimeUnit.MILLISECONDS);
+        for (int attempt = 0; attempt < CHANNEL_REQUEST_REPEATS; attempt++) {
+            executor.schedule(() -> write(SiyiChannelProtocol.requestChannels(
+                            SiyiChannelProtocol.REQUEST_10_HZ)),
+                    attempt * CHANNEL_REQUEST_SPACING_MS, TimeUnit.MILLISECONDS);
+        }
     }
 
     private void readLoop() {
@@ -86,8 +102,13 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
                 Log.d(TAG, "RX " + count + " B (total " + total + "): "
                         + hex(buffer, count, 96));
                 for (int i = 0; i < count; i++) {
-                    TelemetrySnapshot snapshot = decoder.accept(buffer[i] & 0xff);
+                    int nextByte = buffer[i] & 0xff;
+                    int[] channels = channelProtocol.accept(nextByte);
+                    if (channels != null) updateSdState(channels[SiyiChannelProtocol.SD_CHANNEL_INDEX]);
+                    TelemetrySnapshot snapshot = decoder.accept(nextByte);
                     if (snapshot != null) {
+                        if (sdStateKnown) snapshot = withSdState(snapshot);
+                        lastSnapshot = snapshot;
                         long parsed = parsedSnapshots.incrementAndGet();
                         Log.d(TAG, "PARSED #" + parsed
                                 + " link=" + snapshot.linkState
@@ -122,6 +143,31 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
                 if (current != null) current.shutdownNow();
             }
         }
+    }
+
+    private void updateSdState(int channelValue) {
+        boolean nextRun = channelValue >= SD_TOP_MIN;
+        boolean changed = !sdStateKnown || nextRun != sdRun;
+        sdStateKnown = true;
+        sdRun = nextRun;
+        if (!changed) return;
+
+        Log.i(TAG, "RC CH8=" + channelValue + " SD=" + (nextRun ? "TOP" : "NOT_TOP")
+                + " measure=" + (nextRun ? "RUNNING" : "STOPPED"));
+        TelemetrySnapshot previous = lastSnapshot;
+        Listener current = listener;
+        if (previous != null && current != null) {
+            TelemetrySnapshot update = withSdState(previous).buildUpon()
+                    .timestampMs(System.currentTimeMillis()).build();
+            lastSnapshot = update;
+            current.onTelemetry(update);
+        }
+    }
+
+    private TelemetrySnapshot withSdState(TelemetrySnapshot snapshot) {
+        return snapshot.buildUpon().measureState(sdRun
+                ? TelemetrySnapshot.MeasureState.RUNNING
+                : TelemetrySnapshot.MeasureState.STOPPED).build();
     }
 
     private void sendPing() {
@@ -226,6 +272,11 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
     }
 
     @Override public synchronized void stop() {
+        if (running) {
+            byte[] disable = SiyiChannelProtocol.requestChannels(
+                    SiyiChannelProtocol.REQUEST_DISABLED);
+            for (int attempt = 0; attempt < CHANNEL_REQUEST_REPEATS; attempt++) write(disable);
+        }
         running = false;
         synchronized (commandLock) {
             if (pending != null) {

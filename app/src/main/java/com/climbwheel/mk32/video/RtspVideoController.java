@@ -30,7 +30,7 @@ import java.net.SocketException;
 import java.util.Enumeration;
 
 /** Lifecycle-aware RTSP playback with bounded connection attempts and automatic retry. */
-public final class RtspVideoController implements SurfaceHolder.Callback {
+public final class RtspVideoController implements VideoController, SurfaceHolder.Callback {
     public interface Listener { void onAvailabilityChanged(boolean available); }
 
     private static final String TAG = "Mk32Video";
@@ -167,6 +167,7 @@ public final class RtspVideoController implements SurfaceHolder.Callback {
             }
         };
         retry = this::connect;
+        surfaceReady = surfaceView.getHolder().getSurface().isValid();
         surfaceView.getHolder().addCallback(this);
         surfaceView.setVisibility(View.VISIBLE);
     }

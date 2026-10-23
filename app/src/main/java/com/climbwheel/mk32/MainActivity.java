@@ -31,6 +31,9 @@ import com.climbwheel.mk32.telemetry.MavlinkUartSource;
 import com.climbwheel.mk32.telemetry.TelemetrySource;
 import com.climbwheel.mk32.ui.DashboardView;
 import com.climbwheel.mk32.video.RtspVideoController;
+import com.climbwheel.mk32.video.DirectRtspVideoController;
+import com.climbwheel.mk32.video.AdaptiveVideoController;
+import com.climbwheel.mk32.video.VideoController;
 
 import java.io.File;
 import java.io.BufferedReader;
@@ -67,7 +70,7 @@ public final class MainActivity extends Activity implements TelemetrySource.List
     private DashboardView dashboard;
     private FrameLayout rootView;
     private SurfaceView videoSurface;
-    private RtspVideoController videoController;
+    private VideoController videoController;
     private boolean videoPrimary = true;
     private TelemetrySource telemetrySource;
     private final Deque<String> recordedRows = new ArrayDeque<>();
@@ -131,8 +134,16 @@ public final class MainActivity extends Activity implements TelemetrySource.List
                 }
             }
         }
-        videoController = new RtspVideoController(this, videoSurface, videoUrl,
-                dashboard::setVideoStreamAvailable, videoCatchUpEnabled);
+        boolean directVideoTest = BuildConfig.DEBUG
+                && getIntent().getBooleanExtra("video_direct_test", false);
+        videoController = directVideoTest
+                ? new DirectRtspVideoController(this, videoSurface, videoUrl,
+                        dashboard::setVideoStreamAvailable)
+                : BuildConfig.DEBUG && !videoCatchUpEnabled
+                        ? new RtspVideoController(this, videoSurface, videoUrl,
+                                dashboard::setVideoStreamAvailable, false)
+                        : new AdaptiveVideoController(this, videoSurface, videoUrl,
+                                dashboard::setVideoStreamAvailable);
         if (BuildConfig.DEBUG) {
             videoController.setInitialTestPauseMs(getIntent().getIntExtra("video_test_pause_ms", 0));
         }

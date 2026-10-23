@@ -1,74 +1,65 @@
 package com.climbwheel.mk32.video;
 
 import org.junit.Test;
-
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 public final class LivePlaybackCatchUpTest {
-    @Test public void drainsTheObserved625msBacklogWithoutChangingTheSource() {
+    @Test public void drainsBacklogAndRetainsJitterMargin() {
         LivePlaybackCatchUp control = new LivePlaybackCatchUp();
         double bufferedMs = 625;
         boolean caughtUp = false;
-        for (long nowMs = 0; nowMs < 8_000; nowMs += 100) {
+        for (long nowMs = 0; nowMs < 12000; nowMs += 100) {
             float speed = control.update(Math.round(bufferedMs), true, nowMs);
             assertTrue(speed >= 1f && speed <= 1.20f);
-            // A realtime source adds 100 ms while the renderer consumes 100 * speed ms.
             bufferedMs += 100 - 100 * speed;
-            assertTrue("Must retain a jitter margin", bufferedMs >= 150);
+            assertTrue(bufferedMs >= LivePlaybackCatchUp.TARGET_BUFFER_MS - 20);
             if (bufferedMs <= LivePlaybackCatchUp.TARGET_BUFFER_MS) {
                 caughtUp = true;
                 assertEquals(1f, control.update(Math.round(bufferedMs), true, nowMs + 100), 0f);
                 break;
             }
         }
-        assertTrue("The previous fixed backlog must be consumed", caughtUp);
+        assertTrue("Backlog should converge within twelve seconds", caughtUp);
     }
 
-    @Test public void shortBurstDoesNotTriggerAcceleration() {
+    @Test public void shortBurstRestartsTheFullHoldPeriod() {
         LivePlaybackCatchUp control = new LivePlaybackCatchUp();
         assertEquals(1f, control.update(625, true, 0), 0f);
         assertEquals(1f, control.update(625, true, 100), 0f);
-        assertEquals(1f, control.update(200, true, 200), 0f);
-        // A new burst has to pass the full hold period again.
+        assertEquals(1f, control.update(LivePlaybackCatchUp.TARGET_BUFFER_MS + 20, true, 150), 0f);
         assertEquals(1f, control.update(625, true, 300), 0f);
+        assertEquals(1f, control.update(625, true, 400), 0f);
+        assertEquals(1.20f, control.update(625, true, 500), 0f);
+    }
+
+    @Test public void keepsCatchingUpBelowStartUntilTarget() {
+        LivePlaybackCatchUp control = new LivePlaybackCatchUp();
+        control.update(625, true, 0);
+        assertEquals(1.20f, control.update(625, true, 200), 0f);
+        assertEquals(1.10f, control.update(LivePlaybackCatchUp.TARGET_BUFFER_MS + 30, true, 300), 0f);
+        assertEquals(1f, control.update(LivePlaybackCatchUp.TARGET_BUFFER_MS, true, 400), 0f);
+        assertEquals(1f, control.update(LivePlaybackCatchUp.TARGET_BUFFER_MS + 30, true, 500), 0f);
+    }
+
+    @Test public void stalledFlowStopsAccelerationAndResetsHold() {
+        LivePlaybackCatchUp control = new LivePlaybackCatchUp();
+        control.update(625, true, 0);
+        assertEquals(1.20f, control.update(625, true, 200), 0f);
+        assertEquals(1f, control.update(625, false, 300), 0f);
+        assertEquals(1f, control.update(625, true, 400), 0f);
         assertEquals(1f, control.update(625, true, 500), 0f);
-        assertEquals(1.20f, control.update(625, true, 600), 0f);
     }
 
-    @Test public void retainsHysteresisUntilTargetIsReached() {
+    @Test public void invalidBufferAndReconnectDiscardPreviousState() {
         LivePlaybackCatchUp control = new LivePlaybackCatchUp();
         control.update(625, true, 0);
-        assertEquals(1.20f, control.update(625, true, 300), 0f);
-        assertEquals(1.10f, control.update(250, true, 400), 0f);
-        assertEquals(1f, control.update(180, true, 500), 0f);
-        assertEquals(1f, control.update(250, true, 600), 0f);
-    }
-
-    @Test public void stopsAccelerationWhenInputOrRenderingStops() {
-        LivePlaybackCatchUp control = new LivePlaybackCatchUp();
-        control.update(625, true, 0);
-        assertEquals(1.20f, control.update(625, true, 300), 0f);
-        assertEquals(1f, control.update(625, false, 400), 0f);
-        assertEquals(1f, control.update(625, true, 500), 0f);
-        assertEquals(1f, control.update(625, true, 700), 0f);
-    }
-
-    @Test public void lowOrInvalidBufferStopsAcceleration() {
-        LivePlaybackCatchUp control = new LivePlaybackCatchUp();
-        control.update(625, true, 0);
-        control.update(625, true, 300);
+        control.update(625, true, 200);
+        assertEquals(1f, control.update(-1, true, 300), 0f);
         assertEquals(1f, control.update(0, true, 400), 0f);
-        assertEquals(1f, control.update(-1, true, 500), 0f);
-        assertEquals(1f, control.update(160, true, 600), 0f);
-    }
-
-    @Test public void reconnectDiscardsThePreviousPolicyState() {
-        LivePlaybackCatchUp control = new LivePlaybackCatchUp();
-        control.update(625, true, 0);
-        control.update(625, true, 300);
+        control.update(625, true, 500);
+        control.update(625, true, 700);
         control.reset();
-        assertEquals(1f, control.update(250, true, 400), 0f);
-        assertEquals(1f, control.update(625, true, 500), 0f);
+        assertEquals(1f, control.update(625, true, 800), 0f);
     }
 }
