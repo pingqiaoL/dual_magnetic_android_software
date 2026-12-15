@@ -297,10 +297,9 @@ public final class DashboardView extends View {
         TelemetrySnapshot t = live.telemetry;
         boolean demo = t.linkState == TelemetrySnapshot.LinkState.DEMO;
         boolean rc = live.channelsFresh();
-        boolean healthy = live.lightLevel >= 0 && t.hasVehicleFeedback(now) && live.videoStreamAvailable
-                && live.communicationError == null && rc;
+        VehicleLock lock = live.vehicleLock(now);
         if (demo) text(c, "演示数据", 790, 50, 23, light ? LIGHT_AMBER : AMBER, Paint.Align.CENTER, true);
-        drawLink(c, 1106, statusColor(healthy ? StatusTone.GOOD : StatusTone.BAD, light));
+        drawLock(c, 1106, lock, light, headerBackground);
         register("device_status", new RectF(1065, 0, 1147, HEADER_H));
         drawBatteryStatus(c, 1166, live.remoteBattery, light);
         c.save();
@@ -323,25 +322,34 @@ public final class DashboardView extends View {
         return ProbeState.resolve(telemetry, now, channelsFresh(), isThicknessFresh(now));
     }
 
-    private void drawLink(Canvas c, float x, int ink) {
+    private VehicleLock vehicleLock(long now) {
+        return VehicleLock.resolve(telemetry, now, channelsFresh(), communicationError != null);
+    }
+
+    private void drawLock(Canvas c, float x, VehicleLock lock, boolean light, int background) {
+        int ink = lock.healthy ? (light ? 0xff07974c : 0xff37d577)
+                : (light ? 0xffe42f40 : 0xffff525a);
         c.save();
-        c.translate(x, HEADER_H / 2);
-        c.rotate(-43);
+        c.translate(x - 25, HEADER_H / 2 - 25);
         c.scale(1.25f, 1.25f);
-        paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeWidth(3.6f);
         paint.setColor(ink);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(4);
         Paint.Cap cap = paint.getStrokeCap();
         paint.setStrokeCap(Paint.Cap.ROUND);
-        for (int i = 0; i < 2; i++) {
-            c.drawArc(-17.3f, -7.3f, -2.7f, 7.3f, 90, 180, false, paint);
-            c.drawLine(-10, -7.3f, -4, -7.3f, paint);
-            c.drawLine(-10, 7.3f, -4, 7.3f, paint);
-            c.rotate(180);
+        if (lock.position == TelemetrySnapshot.VehicleState.UNLOCKED) {
+            c.drawLine(26, 18, 26, 11, paint);
+            c.drawArc(26, 4.5f, 39, 17.5f, 180, 180, false, paint);
+        } else {
+            c.drawLine(12, 18, 12, 12, paint);
+            c.drawArc(12, 4, 28, 20, 180, 180, false, paint);
+            c.drawLine(28, 12, 28, 18, paint);
         }
-        c.drawLine(-8, 0, 8, 0, paint);
         paint.setStrokeCap(cap);
-        paint.setStyle(Paint.Style.FILL);
+        fill(c, ink, 6.5f, 16.5f, 33.5f, 36.5f, 4);
+        // Unknown uses the same red closed icon; the tap detail retains its actual status.
+        circle(c, background, 20, 24.5f, 3);
+        fill(c, background, 18.4f, 25, 21.6f, 31.5f, 1);
         c.restore();
     }
 
@@ -394,16 +402,7 @@ public final class DashboardView extends View {
 
     private void explainDevice() {
         DashboardView live = liveSource == null ? this : liveSource;
-        long now = System.currentTimeMillis();
-        String reason = !live.channelsFresh() ? "未收到拨杆信号" :
-                live.lightLevel < 0 ? "灯光拨杆信号异常" :
-                !TelemetrySnapshot.fresh(now, live.telemetry.nxHeartbeatMs) ? "未收到机器人信号" :
-                !live.telemetry.hasVehicleFeedback(now) ? "车辆状态异常或尚未收到反馈" :
-                live.communicationError != null ? "通信异常" :
-                !live.videoStreamAvailable ? "暂无视频画面" :
-                live.telemetry.vehicleState == TelemetrySnapshot.VehicleState.UNLOCKED
-                        ? "互联就绪 · 已解锁" : "互联就绪 · 待解锁";
-        showMessage(reason);
+        showMessage(live.vehicleLock(System.currentTimeMillis()).label);
     }
 
     private void drawVideoPrimary(Canvas c) {
@@ -827,7 +826,8 @@ public final class DashboardView extends View {
     }
 
     private void drawTransientMessage(Canvas c) {
-        String message = communicationError != null ? "通信错误：" + communicationError : transientMessage;
+        String message = communicationError != null
+                ? "通信错误：" + communicationError + " · 锁定状态未知" : transientMessage;
         if (message == null) return;
         if (communicationError == null && SystemClock.uptimeMillis() >= transientMessageUntil) {
             transientMessage = null;
@@ -838,7 +838,7 @@ public final class DashboardView extends View {
         fill(c, Color.argb(235, 4, 17, 29), left, 894, left + width, 958, 12);
         stroke(c, communicationError == null ? Color.rgb(85, 111, 132) : RED,
                 left, 894, left + width, 958, 12, 1.5f);
-        text(c, message, DESIGN_W / 2f, 935, 20, Color.WHITE, Paint.Align.CENTER, true);
+        text(c, message, DESIGN_W / 2f, 935, fittedSize(message, 20, width - 32, true), Color.WHITE, Paint.Align.CENTER, true);
     }
 
     private void register(String action, RectF area) { actions.put(action, new RectF(area)); }
