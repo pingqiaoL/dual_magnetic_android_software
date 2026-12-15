@@ -1,6 +1,6 @@
 # MK32 ↔ ORIN-NX 双向 MAVLink 协议
 
-> 0.8.12 更新：当前安卓测厚轮次由本地 SDK CH8（SD 最上档）决定。MEAS_RUN 仍可解析，获取 SD 后以 SD 为准；Orin 目前不发送 MEAS_RUN，且测厚命令返回不支持。本文其他 MEAS_RUN/命令内容作为协议扩展约定，不能视作当前机载功能已接入。详见 [版本说明](RELEASE_0_8_12.md)。
+> 0.8.15 起，安卓测厚轮次由本地 SDK 的 CH10（SF 下档）决定。Orin 等待 C 板到位后发送 `THICKNESS`。`MEAS_RUN` 保留协议解析，App 串口接收层以 SF 状态控制记录。本文的测厚命令和 `MEAS_RUN` 字段用于描述协议约定。当前行为见 [开发指南](DEVELOPMENT_GUIDE.md)。
 
 当前版本的完整实现说明与已知兼容限制见 [开发文档](DEVELOPMENT_GUIDE.md)。本文描述对端联调约定，简洁界面不再逐项显示早期版本的全部链路诊断文字。
 

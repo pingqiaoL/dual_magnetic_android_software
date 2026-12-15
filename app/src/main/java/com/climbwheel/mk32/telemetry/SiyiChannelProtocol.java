@@ -3,7 +3,7 @@ package com.climbwheel.mk32.telemetry;
 /** Minimal MK32 data-link SDK support for requesting and decoding RC channels. */
 final class SiyiChannelProtocol {
     static final int CHANNEL_COUNT = 16;
-    static final int SD_CHANNEL_INDEX = 7;
+    static final int SF_CHANNEL_INDEX = 9;
     static final int REQUEST_10_HZ = 4;
     static final int REQUEST_DISABLED = 0;
 

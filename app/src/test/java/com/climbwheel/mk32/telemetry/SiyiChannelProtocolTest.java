@@ -4,7 +4,9 @@ import org.junit.Test;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
 
 public final class SiyiChannelProtocolTest {
     @Test public void requestMatchesMk32ManualExample() {
@@ -23,7 +25,20 @@ public final class SiyiChannelProtocolTest {
             if (next != null) channels = next;
         }
         assertEquals(16, channels.length);
-        assertEquals(1950, channels[SiyiChannelProtocol.SD_CHANNEL_INDEX]);
+        assertEquals(1950, channels[7]); // SD / CH8 is high in this captured frame.
+        assertEquals(1050, channels[SiyiChannelProtocol.SF_CHANNEL_INDEX]);
+        assertTrue(MavlinkUartSource.isSfDown(channels[SiyiChannelProtocol.SF_CHANNEL_INDEX]));
+    }
+
+    @Test public void onlySfDownStartsRecording() {
+        assertTrue(MavlinkUartSource.isSfDown(900));
+        assertTrue(MavlinkUartSource.isSfDown(1050));
+        assertTrue(MavlinkUartSource.isSfDown(1250));
+        assertFalse(MavlinkUartSource.isSfDown(899));
+        assertFalse(MavlinkUartSource.isSfDown(1251));
+        assertFalse(MavlinkUartSource.isSfDown(1500));
+        assertFalse(MavlinkUartSource.isSfDown(1950));
+        assertFalse(MavlinkUartSource.isSfDown(0));
     }
 
     @Test public void rejectsCorruptedFrame() {

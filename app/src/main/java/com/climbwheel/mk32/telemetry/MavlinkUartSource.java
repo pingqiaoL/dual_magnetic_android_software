@@ -1,5 +1,6 @@
 package com.climbwheel.mk32.telemetry;
 
+import android.os.SystemClock;
 import android.util.Log;
 
 import com.climbwheel.mk32.model.TelemetrySnapshot;
@@ -25,9 +26,11 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
     private static final long RX_TIMEOUT_MS = 3500;
     private static final long COMMAND_RETRY_MS = 900;
     private static final int COMMAND_MAX_ATTEMPTS = 3;
-    private static final int SD_TOP_MIN = 1750;
+    private static final int SF_DOWN_MIN = 900;
+    private static final int SF_DOWN_MAX = 1250;
     private static final int CHANNEL_REQUEST_REPEATS = 3;
     private static final long CHANNEL_REQUEST_SPACING_MS = 100;
+    private static final long CHANNEL_FRAME_TIMEOUT_MS = 1000;
 
     private final File device;
     private final Object outputLock = new Object();
@@ -42,13 +45,14 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
     private ScheduledExecutorService executor;
     private volatile boolean running;
     private volatile long lastRxAt;
+    private volatile long lastChannelFrameAt;
     private volatile Listener listener;
     private FileInputStream input;
     private FileOutputStream output;
     private PendingCommand pending;
     private boolean writeErrorReported;
-    private volatile boolean sdStateKnown;
-    private volatile boolean sdRun;
+    private volatile boolean sfStateKnown;
+    private volatile boolean sfRun;
     private volatile TelemetrySnapshot lastSnapshot;
 
     public MavlinkUartSource(String path) { device = new File(path); }
@@ -75,8 +79,9 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
         transmittedBytes.set(0);
         parsedSnapshots.set(0);
         channelProtocol.reset();
-        sdStateKnown = false;
-        sdRun = false;
+        lastChannelFrameAt = SystemClock.elapsedRealtime();
+        sfStateKnown = false;
+        sfRun = false;
         lastSnapshot = null;
         running = true;
         writeErrorReported = false;
@@ -86,6 +91,8 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
                 0, 1, TimeUnit.SECONDS);
         executor.scheduleAtFixedRate(this::sendPing, 300, 2000, TimeUnit.MILLISECONDS);
         executor.scheduleAtFixedRate(this::checkPendingCommand, 200, 200, TimeUnit.MILLISECONDS);
+        executor.scheduleWithFixedDelay(this::requestChannelsIfStale, CHANNEL_FRAME_TIMEOUT_MS,
+                CHANNEL_FRAME_TIMEOUT_MS, TimeUnit.MILLISECONDS);
         for (int attempt = 0; attempt < CHANNEL_REQUEST_REPEATS; attempt++) {
             executor.schedule(() -> write(SiyiChannelProtocol.requestChannels(
                             SiyiChannelProtocol.REQUEST_10_HZ)),
@@ -104,10 +111,13 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
                 for (int i = 0; i < count; i++) {
                     int nextByte = buffer[i] & 0xff;
                     int[] channels = channelProtocol.accept(nextByte);
-                    if (channels != null) updateSdState(channels[SiyiChannelProtocol.SD_CHANNEL_INDEX]);
+                    if (channels != null) {
+                        lastChannelFrameAt = SystemClock.elapsedRealtime();
+                        updateSfState(channels[SiyiChannelProtocol.SF_CHANNEL_INDEX]);
+                    }
                     TelemetrySnapshot snapshot = decoder.accept(nextByte);
                     if (snapshot != null) {
-                        if (sdStateKnown) snapshot = withSdState(snapshot);
+                        snapshot = withSfState(snapshot);
                         lastSnapshot = snapshot;
                         long parsed = parsedSnapshots.incrementAndGet();
                         Log.d(TAG, "PARSED #" + parsed
@@ -145,29 +155,44 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
         }
     }
 
-    private void updateSdState(int channelValue) {
-        boolean nextRun = channelValue >= SD_TOP_MIN;
-        boolean changed = !sdStateKnown || nextRun != sdRun;
-        sdStateKnown = true;
-        sdRun = nextRun;
-        if (!changed) return;
-
-        Log.i(TAG, "RC CH8=" + channelValue + " SD=" + (nextRun ? "TOP" : "NOT_TOP")
-                + " measure=" + (nextRun ? "RUNNING" : "STOPPED"));
-        TelemetrySnapshot previous = lastSnapshot;
-        Listener current = listener;
-        if (previous != null && current != null) {
-            TelemetrySnapshot update = withSdState(previous).buildUpon()
-                    .timestampMs(System.currentTimeMillis()).build();
-            lastSnapshot = update;
-            current.onTelemetry(update);
+    private void requestChannelsIfStale() {
+        if (SystemClock.elapsedRealtime() - lastChannelFrameAt >= CHANNEL_FRAME_TIMEOUT_MS) {
+            write(SiyiChannelProtocol.requestChannels(SiyiChannelProtocol.REQUEST_10_HZ));
         }
     }
 
-    private TelemetrySnapshot withSdState(TelemetrySnapshot snapshot) {
-        return snapshot.buildUpon().measureState(sdRun
-                ? TelemetrySnapshot.MeasureState.RUNNING
-                : TelemetrySnapshot.MeasureState.STOPPED).build();
+    static boolean isSfDown(int channelValue) {
+        return channelValue >= SF_DOWN_MIN && channelValue <= SF_DOWN_MAX;
+    }
+
+    private void updateSfState(int channelValue) {
+        boolean nextRun = isSfDown(channelValue);
+        boolean changed = !sfStateKnown || nextRun != sfRun;
+        sfStateKnown = true;
+        sfRun = nextRun;
+        if (!changed) return;
+
+        Log.i(TAG, "RC CH10=" + channelValue + " SF=" + (nextRun ? "DOWN" : "NOT_DOWN")
+                + " measure=" + (nextRun ? "RUNNING" : "STOPPED"));
+        TelemetrySnapshot previous = lastSnapshot;
+        Listener current = listener;
+        if (current == null) return;
+        if (previous == null) previous = TelemetrySnapshot.builder().build();
+        TelemetrySnapshot.Builder update = previous.buildUpon()
+                .timestampMs(System.currentTimeMillis()).measureState(sfMeasureState());
+        // A local switch event starts the round without contributing a measurement.
+        if (nextRun) update.thicknessDataMs(0);
+        lastSnapshot = update.build();
+        current.onTelemetry(lastSnapshot);
+    }
+
+    private TelemetrySnapshot withSfState(TelemetrySnapshot snapshot) {
+        TelemetrySnapshot.MeasureState state = sfMeasureState();
+        return snapshot.measureState == state ? snapshot : snapshot.buildUpon().measureState(state).build();
+    }
+
+    private TelemetrySnapshot.MeasureState sfMeasureState() {
+        return sfRun ? TelemetrySnapshot.MeasureState.RUNNING : TelemetrySnapshot.MeasureState.STOPPED;
     }
 
     private void sendPing() {
@@ -246,8 +271,8 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
     }
 
     private boolean write(byte[] bytes) {
-        if (!running) return false;
         synchronized (outputLock) {
+            if (!running) return false;
             try {
                 if (output == null) return false;
                 output.write(bytes);
@@ -272,12 +297,14 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
     }
 
     @Override public synchronized void stop() {
-        if (running) {
-            byte[] disable = SiyiChannelProtocol.requestChannels(
-                    SiyiChannelProtocol.REQUEST_DISABLED);
-            for (int attempt = 0; attempt < CHANNEL_REQUEST_REPEATS; attempt++) write(disable);
+        synchronized (outputLock) {
+            if (running) {
+                byte[] disable = SiyiChannelProtocol.requestChannels(
+                        SiyiChannelProtocol.REQUEST_DISABLED);
+                for (int attempt = 0; attempt < CHANNEL_REQUEST_REPEATS; attempt++) write(disable);
+                running = false;
+            }
         }
-        running = false;
         synchronized (commandLock) {
             if (pending != null) {
                 pending.callback.onResult(pending.command, false, "UART 已停止");
