@@ -66,15 +66,39 @@ public final class DashboardView extends View {
     private final Map<String, RectF> actions = new HashMap<>();
     private ThicknessHistory thicknessHistory = new ThicknessHistory();
     private boolean savedDataView;
-    private final SimpleDateFormat headerClock = new SimpleDateFormat("yyyy-MM-dd  HH:mm:ss", Locale.CHINA);
+    private final SimpleDateFormat historyTimeFormat = new SimpleDateFormat("yyyy-MM-dd  HH:mm:ss", Locale.CHINA);
     private final RectF chartTouchArea = new RectF();
 
     private TelemetrySnapshot telemetry = TelemetrySnapshot.builder().build();
     private ActionListener actionListener;
     private String communicationError;
-    private boolean localRecording;
+    private long channelsAt;
+    private int lightLevel = -1;
+    private DashboardView liveSource;
+    private int roundPoints;
+    private long lastSampleMs;
+    private float lastValue;
+    private static final int BLUE = Color.rgb(0, 102, 202);
+
+    public void followStatus(DashboardView source) { liveSource = source; }
+    public void setChannels(int level, long at) {
+        lightLevel = level;
+        channelsAt = at;
+        invalidate();
+    }
+
+    private boolean channelsFresh() {
+        return channelsAt > 0 && SystemClock.elapsedRealtime() - channelsAt < 1000;
+    }
+
+    public String recordingLabel() {
+        if (!roundRunning) return "未在记录";
+        if (!channelsFresh() && telemetry.linkState != TelemetrySnapshot.LinkState.DEMO) return "拨杆信号中断";
+        if (roundPoints == 0) return "等待有效读数";
+        return isThicknessFresh(System.currentTimeMillis()) ? "正在记录" : "等待读数";
+    }
     private boolean videoPrimary = true;
-    private boolean videoStreamAvailable;
+    private volatile boolean videoStreamAvailable;
     private int remoteBattery = -1;
     private String transientMessage;
     private long transientMessageUntil;
@@ -145,6 +169,7 @@ public final class DashboardView extends View {
         for (int i = 0; i < saved.timestamps.length; i++) {
             thicknessHistory.add(saved.timestamps[i], saved.values[i]);
         }
+        roundPoints = saved.values.length;
         roundStartMs = saved.startMs;
         roundStopMs = saved.endMs;
         roundRunning = false;
@@ -169,9 +194,13 @@ public final class DashboardView extends View {
             }
             previousMeasureState = value.measureState;
         }
-        if (roundRunning && value.thicknessDataMs > lastThicknessDataMs
+        if (roundRunning && value.thicknessDataMs >= roundStartMs
+                && value.thicknessDataMs > lastThicknessDataMs
                 && thicknessHistory.add(value.thicknessDataMs, value.thickness)) {
             lastThicknessDataMs = value.thicknessDataMs;
+            if (roundPoints++ == 0) roundStartMs = value.thicknessDataMs;
+            lastSampleMs = value.thicknessDataMs;
+            lastValue = value.thickness;
             if (chartLive) selectedSampleMs = 0;
         } else if (value.thicknessDataMs > lastThicknessDataMs) {
             // Consume out-of-round messages so a later heartbeat cannot add them to a new round.
@@ -183,6 +212,8 @@ public final class DashboardView extends View {
     private void beginMeasurementRound(long timestampMs) {
         thicknessHistory.clear();
         roundRunning = true;
+        roundPoints = 0;
+        lastSampleMs = 0;
         roundStartMs = timestampMs > 0 ? timestampMs : System.currentTimeMillis();
         roundStopMs = 0;
         chartLive = true;
@@ -199,24 +230,8 @@ public final class DashboardView extends View {
         selectedSampleMs = 0;
     }
 
-    private void clearDisplayedRound() {
-        thicknessHistory.clear();
-        selectedSampleMs = 0;
-        chartLive = true;
-        historicalChartEndMs = 0;
-        if (!roundRunning) {
-            roundStartMs = 0;
-            roundStopMs = 0;
-        }
-    }
-
     public void setCommunicationError(String value) {
         communicationError = value;
-        postInvalidateOnAnimation();
-    }
-
-    public void setLocalRecording(boolean value) {
-        localRecording = value;
         postInvalidateOnAnimation();
     }
 
@@ -276,39 +291,119 @@ public final class DashboardView extends View {
         paint.setStrokeWidth(1.2f);
         c.drawLine(0, HEADER_H, DESIGN_W, HEADER_H, paint);
         text(c, "磁轮检测机器人", 24, 53, 29, headerText, Paint.Align.LEFT, true);
-        text(c, headerClock.format(new Date()), 250, 51, 18, headerMuted, Paint.Align.LEFT, false);
 
         long now = System.currentTimeMillis();
-        boolean demo = telemetry.linkState == TelemetrySnapshot.LinkState.DEMO;
-        boolean nxFresh = telemetry.nxHeartbeatMs > 0 && now - telemetry.nxHeartbeatMs < 3500;
-        boolean stmFresh = telemetry.stm32Connected && telemetry.stm32DataMs > 0
-                && now - telemetry.stm32DataMs < 3500;
-        boolean linkHealthy = demo || nxFresh;
+        DashboardView live = liveSource == null ? this : liveSource;
+        TelemetrySnapshot t = live.telemetry;
+        boolean demo = t.linkState == TelemetrySnapshot.LinkState.DEMO;
+        boolean rc = live.channelsFresh();
+        boolean healthy = live.lightLevel >= 0 && t.hasVehicleFeedback(now) && live.videoStreamAvailable
+                && live.communicationError == null && rc;
+        if (demo) text(c, "演示数据", 790, 50, 23, light ? LIGHT_AMBER : AMBER, Paint.Align.CENTER, true);
+        drawLink(c, 1106, statusColor(healthy ? StatusTone.GOOD : StatusTone.BAD, light));
+        register("device_status", new RectF(1065, 0, 1147, HEADER_H));
+        drawBatteryStatus(c, 1166, live.remoteBattery, light);
+        c.save();
+        c.scale(.88f, .88f, 1326, 41);
+        drawBulb(c, 1326, rc ? live.lightLevel : -1, light);
+        c.restore();
+        boolean speedKnown = (demo || TelemetrySnapshot.fresh(now, t.speedMs))
+                && !Float.isNaN(t.speed) && !Float.isInfinite(t.speed);
+        text(c, speedKnown ? String.format(Locale.CHINA, "%.2f m/s", t.speed) : "0.00 m/s",
+                1434, 50, 23, speedKnown ? headerText : headerMuted, Paint.Align.CENTER, true);
+        ProbeState probe = live.probeState(now);
+        int ink = probe == ProbeState.READY ? (light ? 0xff0baf59 : 0xff37d577)
+                : probe == ProbeState.WAITING ? (light ? 0xffd59300 : 0xffffc335)
+                : (light ? 0xff65788a : 0xff8697a6);
+        drawProbe(c, 1541, ink);
+        register("probe_status", new RectF(1500, 0, 1582, HEADER_H));
+    }
 
-        status(c, 710, statusColor(demo ? StatusTone.WARNING
-                        : linkHealthy ? StatusTone.GOOD : StatusTone.BAD, light),
-                demo ? "演示数据" : linkHealthy ? "遥控已连接" : "遥控未连接");
-        drawBatteryStatus(c, 885, remoteBattery >= 0 ? remoteBattery : telemetry.remoteBattery, light);
+    private ProbeState probeState(long now) {
+        return ProbeState.resolve(telemetry, now, channelsFresh(), isThicknessFresh(now));
+    }
 
-        String vehicle;
-        int vehicleColor;
-        if (telemetry.vehicleState == TelemetrySnapshot.VehicleState.UNLOCKED) {
-            vehicle = "车辆已解锁";
-            vehicleColor = statusColor(StatusTone.GOOD, light);
-        } else if (telemetry.vehicleState == TelemetrySnapshot.VehicleState.LOCKED) {
-            vehicle = "车辆未解锁";
-            vehicleColor = statusColor(StatusTone.WARNING, light);
-        } else {
-            vehicle = "车辆异常";
-            vehicleColor = statusColor(StatusTone.BAD, light);
+    private void drawLink(Canvas c, float x, int ink) {
+        c.save();
+        c.translate(x, HEADER_H / 2);
+        c.rotate(-43);
+        c.scale(1.25f, 1.25f);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(3.6f);
+        paint.setColor(ink);
+        Paint.Cap cap = paint.getStrokeCap();
+        paint.setStrokeCap(Paint.Cap.ROUND);
+        for (int i = 0; i < 2; i++) {
+            c.drawArc(-17.3f, -7.3f, -2.7f, 7.3f, 90, 180, false, paint);
+            c.drawLine(-10, -7.3f, -4, -7.3f, paint);
+            c.drawLine(-10, 7.3f, -4, 7.3f, paint);
+            c.rotate(180);
         }
-        status(c, 1055, vehicleColor, vehicle);
-        status(c, 1237, statusColor(stmFresh || demo ? StatusTone.GOOD : StatusTone.BAD, light),
-                String.format(Locale.CHINA, "速度 %.2f m/s", telemetry.speed));
+        c.drawLine(-8, 0, 8, 0, paint);
+        paint.setStrokeCap(cap);
+        paint.setStyle(Paint.Style.FILL);
+        c.restore();
+    }
 
-        boolean running = telemetry.measureState == TelemetrySnapshot.MeasureState.RUNNING;
-        status(c, 1432, statusColor(running ? StatusTone.GOOD : StatusTone.NEUTRAL, light),
-                running ? "测厚运行中" : "测厚已停止");
+    // One side profile in a 40-unit square. Only the tint changes with state.
+    private void drawProbe(Canvas c, float x, int ink) {
+        c.save();
+        c.translate(x - 25, HEADER_H / 2 - 25);
+        c.scale(1.25f, 1.25f);
+        paint.setColor(ink);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(3.1f);
+        Path cable = new Path();
+        cable.moveTo(1.5f, 22);
+        cable.quadTo(3, 20, 10, 20);
+        c.drawPath(cable, paint);
+        circle(c, ink, 1.5f, 22, 1.55f);
+        fill(c, ink, 8, 15.5f, 15, 24.5f, 1.4f);
+        fill(c, ink, 12, 12, 26, 28, 3);
+        fill(c, ink, 20, 12, 26, 28, 0);
+        fill(c, ink, 27.5f, 12, 29.3f, 28, 0);
+        fill(c, ink, 30.8f, 12, 33, 28, .5f);
+        fill(c, ink, 34.5f, 10.5f, 40, 29.5f, 1.5f);
+        c.restore();
+    }
+
+    private void drawBulb(Canvas c, float x, int level, boolean light) {
+        int ink = level > 0 ? (light ? 0xff00a75a : 0xff33e487)
+                : (light ? 0xff667583 : 0xff85939f);
+        Path bulb = new Path();
+        bulb.moveTo(x - 7, 51);
+        bulb.cubicTo(x - 7, 45, x - 17, 43, x - 17, 33);
+        bulb.cubicTo(x - 17, 10, x + 17, 10, x + 17, 33);
+        bulb.cubicTo(x + 17, 43, x + 7, 45, x + 7, 51);
+        bulb.close();
+        paint.setColor(ink);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(2.8f);
+        c.drawPath(bulb, paint);
+        paint.setStyle(Paint.Style.FILL);
+        if (level > 0) {
+            c.save();
+            if (level == 1) c.clipRect(x - 20, 33, x + 20, 54);
+            c.drawPath(bulb, paint);
+            c.restore();
+        }
+        fill(c, ink, x - 8, 55, x + 8, 59, 2);
+        fill(c, ink, x - 5, 61, x + 5, 64, 2);
+        if (level < 0) text(c, "?", x, 41, 20, ink, Paint.Align.CENTER, true);
+    }
+
+    private void explainDevice() {
+        DashboardView live = liveSource == null ? this : liveSource;
+        long now = System.currentTimeMillis();
+        String reason = !live.channelsFresh() ? "未收到拨杆信号" :
+                live.lightLevel < 0 ? "灯光拨杆信号异常" :
+                !TelemetrySnapshot.fresh(now, live.telemetry.nxHeartbeatMs) ? "未收到机器人信号" :
+                !live.telemetry.hasVehicleFeedback(now) ? "车辆状态异常或尚未收到反馈" :
+                live.communicationError != null ? "通信异常" :
+                !live.videoStreamAvailable ? "暂无视频画面" :
+                live.telemetry.vehicleState == TelemetrySnapshot.VehicleState.UNLOCKED
+                        ? "互联就绪 · 已解锁" : "互联就绪 · 待解锁";
+        showMessage(reason);
     }
 
     private void drawVideoPrimary(Canvas c) {
@@ -325,55 +420,111 @@ public final class DashboardView extends View {
         fill(c, LIGHT_CARD, 18, 103, 1582, 976, 18);
         stroke(c, LIGHT_BORDER, 18, 103, 1582, 976, 18, 1.2f);
 
-        text(c, savedDataView ? "历史数据" : "测厚数据", 38, 157, 30, LIGHT_TEXT, Paint.Align.LEFT, true);
         long now = System.currentTimeMillis();
-        boolean fresh = isThicknessFresh(now);
-        String value = String.format(Locale.CHINA, "%.1f", displayedThickness(now));
-        text(c, value, 176, 180, 63, TEAL, Paint.Align.LEFT, false);
-        text(c, "μm", 188 + measureText(value, 63, false), 180, 32, LIGHT_TEXT, Paint.Align.LEFT, false);
-        long endMs = chartEndMs(now);
-        ThicknessHistory.Stats stats = thicknessHistory.stats(endMs - chartWindowMs, endMs);
-        String summary = stats.count == 0 ? ""
-                : String.format(Locale.CHINA, "点数 %d    最小 %.1f    最大 %.1f    平均 %.1f μm",
-                stats.count, stats.minimum, stats.maximum, stats.average);
-        text(c, summary, 500, 169, 19, LIGHT_MUTED, Paint.Align.LEFT, false);
-        text(c, formatElapsed(roundElapsedMs(now)), 1165, 169, 21,
-                roundRunning ? LIGHT_GREEN : LIGHT_MUTED, Paint.Align.RIGHT, true);
-
-        RectF history = new RectF(1220, 125, 1542, 190);
-        fill(c, Color.rgb(236, 248, 249), history.left, history.top, history.right, history.bottom, 12);
-        stroke(c, TEAL, history.left, history.top, history.right, history.bottom, 12, 1.4f);
-        text(c, savedDataView ? "返回测量" : "历史数据", history.centerX(), 167, 24,
-                LIGHT_TEXT, Paint.Align.CENTER, true);
+        text(c, savedDataView ? "历史厚度" : "实时厚度", 46, 174, 34, LIGHT_TEXT, Paint.Align.LEFT, true);
+        String value = reading(now);
+        float size = fittedSize(value, 70, 202, true);
+        text(c, value, 212, 184, size, 0xff009aac, Paint.Align.LEFT, true);
+        text(c, "μm", 223 + measureText(value, size, true), 184, 30, LIGHT_TEXT, Paint.Align.LEFT, false);
+        long end = chartEndMs(now);
+        ThicknessHistory.Stats stats = thicknessHistory.stats(end - chartWindowMs, end);
+        drawStatistic(c, 490, "最小值", stats.minimum);
+        drawStatistic(c, 694, "最大值", stats.maximum);
+        drawStatistic(c, 898, "平均值", stats.average);
+        RectF history = new RectF(1120, 123, 1560, 205);
+        fill(c, 0xffe5f6fb, history.left, history.top, history.right, history.bottom, 14);
+        stroke(c, TEAL, history.left, history.top, history.right, history.bottom, 14, 1.4f);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(3);
+        paint.setColor(BLUE);
+        c.drawCircle(1256, 164, 17, paint);
+        c.drawLine(1256, 152, 1256, 164, paint);
+        c.drawLine(1256, 164, 1265, 168, paint);
+        text(c, savedDataView ? "返回测量" : "历史数据", 1292, 175, 31,
+                LIGHT_TEXT, Paint.Align.LEFT, true);
         register(savedDataView ? "history_close" : "history_open", history);
-
-        chartButton(c, "chart_zoom_in", "放大 ＋", 100, 250);
-        chartButton(c, "chart_zoom_out", "缩小 −", 265, 415);
-        chartButton(c, "chart_zoom_reset", "复位", 430, 550);
+        chartButton(c, "chart_zoom_in", "放大 ＋", 120, 268);
+        chartButton(c, "chart_zoom_out", "缩小 −", 286, 434);
+        chartButton(c, "chart_zoom_reset", "复位", 452, 582);
         text(c, String.format(Locale.CHINA, "%.1f 秒/屏", chartWindowMs / 1000f),
-                570, 217, 18, LIGHT_MUTED, Paint.Align.LEFT, false);
+                606, 256, 22, LIGHT_MUTED, Paint.Align.LEFT, false);
+        if (!chartLive && !savedDataView) chartButton(c, "chart_live", "回到实时", 891, 1075);
 
-        if (!savedDataView) {
-            RectF clear = new RectF(995, 187, 1165, 232);
-            fill(c, Color.rgb(249, 250, 251), clear.left, clear.top, clear.right, clear.bottom, 10);
-            stroke(c, LIGHT_AMBER, clear.left, clear.top, clear.right, clear.bottom, 10, 1.4f);
-            text(c, "清空数据", clear.centerX(), 217, 18, LIGHT_TEXT, Paint.Align.CENTER, true);
-            register("chart_clear", clear);
-        }
-        if (!chartLive && !savedDataView) {
-            RectF live = new RectF(810, 187, 980, 232);
-            fill(c, Color.rgb(240, 250, 251), live.left, live.top, live.right, live.bottom, 10);
-            stroke(c, TEAL, live.left, live.top, live.right, live.bottom, 10, 1.2f);
-            text(c, "回到实时", live.centerX(), 217, 18, LIGHT_TEXT, Paint.Align.CENTER, true);
-            register("chart_live", live);
-        }
-
-        RectF chart = new RectF(100, 250, 1180, 875);
+        drawSessionPanel(c, now);
+        RectF chart = new RectF(126, 313, 1095, 894);
         chartTouchArea.set(chart);
         drawTimeSeriesChart(c, chart, false, now);
-        RectF mini = new RectF(1190, 650, 1572, 968);
-        drawVideoSurface(c, mini, true);
-        if (!savedDataView) register("swap_view", mini);
+        if (!savedDataView) {
+            RectF mini = new RectF(1120, 698, 1560, 946);
+            drawVideoSurface(c, mini, true);
+            register("swap_view", mini);
+        } else {
+            text(c, "记录开始时间", 1168, 607, 23, LIGHT_MUTED, Paint.Align.LEFT, false);
+            text(c, historyTimeFormat.format(new Date(roundStartMs)), 1168, 654, 24, LIGHT_TEXT, Paint.Align.LEFT, true);
+            text(c, "当前测量 · " + liveSource.recordingLabel(), 1168, 860, 22, BLUE, Paint.Align.LEFT, true);
+        }
+    }
+
+    private float fittedSize(String value, float size, float width, boolean bold) {
+        return size * Math.min(1f, width / Math.max(1f, measureText(value, size, bold)));
+    }
+
+    private void drawStatistic(Canvas c, float left, String title, float value) {
+        fill(c, 0xffc8d4df, left, 126, left + 1.6f, 194, 0);
+        text(c, title, left + 102, 137, 22, 0xff46596b, Paint.Align.CENTER, false);
+        String number = String.format(Locale.CHINA, "%.1f", value);
+        text(c, number, left + 102, 192, fittedSize(number, 49, 180, true),
+                0xff102135, Paint.Align.CENTER, true);
+    }
+
+    private void drawSessionPanel(Canvas c, long now) {
+        final int background = 0xffedf3f8;
+        final int label = 0xff394b5d;
+        final int number = 0xff102135;
+        fill(c, background, 1120, 230, 1560, 562, 20);
+        fill(c, LIGHT_GRID, 1146, 330, 1534, 332, 0);
+        fill(c, LIGHT_GRID, 1146, 445, 1534, 447, 0);
+
+        text(c, savedDataView ? "历史测量" : "本次测量", 1146, 292, 31,
+                number, Paint.Align.LEFT, true);
+        String status = savedDataView ? "历史回放" : recordingLabel();
+        boolean recording = roundRunning && roundPoints > 0 && isThicknessFresh(now);
+        int color = savedDataView ? BLUE : !roundRunning ? LIGHT_MUTED
+                : recording ? 0xff008342 : 0xff995900;
+        float statusSize = fittedSize(status, 27, 214, false);
+        float dotX = 1534 - measureText(status, statusSize, false) - 23;
+        circle(c, color, dotX, 281, 9);
+        text(c, status, 1534, 290, statusSize, color, Paint.Align.RIGHT, false);
+
+        // Stopwatch and sample markers share the same aligned icon column.
+        paint.setColor(label);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(3);
+        c.drawCircle(1168, 391, 16, paint);
+        c.drawLine(1168, 369, 1168, 375, paint);
+        c.drawLine(1163, 369, 1173, 369, paint);
+        c.drawLine(1179, 379, 1183, 375, paint);
+        c.drawLine(1168, 381, 1168, 391, paint);
+        c.drawLine(1168, 391, 1174, 391, paint);
+        c.drawLine(1149, 503, 1187, 503, paint);
+        for (int x = 1149; x <= 1187; x += 19) {
+            circle(c, label, x, 503, 6);
+            circle(c, background, x, 503, 3);
+        }
+        text(c, "测量时长", 1210, 397, 25, label, Paint.Align.LEFT, false);
+        text(c, "有效点数", 1210, 512, 25, label, Paint.Align.LEFT, false);
+        String elapsed = duration(roundElapsedMs(now));
+        text(c, elapsed, 1534, 404, fittedSize(elapsed, 44, 204, true),
+                number, Paint.Align.RIGHT, true);
+        String points = String.valueOf(roundPoints);
+        text(c, points, 1494, 519, fittedSize(points, 44, 164, true),
+                number, Paint.Align.RIGHT, true);
+        text(c, "点", 1534, 517, 28, label, Paint.Align.RIGHT, true);
+    }
+
+    public static String duration(long millis) {
+        long seconds = Math.max(0, millis) / 1000;
+        return String.format(Locale.CHINA, "%02d:%02d", seconds / 60, seconds % 60);
     }
 
     private void drawThicknessCard(Canvas c, RectF r) {
@@ -383,7 +534,7 @@ public final class DashboardView extends View {
         stroke(c, pressed ? TEAL : LIGHT_BORDER,
                 r.left, r.top, r.right, r.bottom, 20, pressed ? 2.5f : 1.5f);
 
-        String value = String.format(Locale.CHINA, "%.1f", displayedThickness(System.currentTimeMillis()));
+        String value = reading(System.currentTimeMillis());
         float size = Math.min(126f, r.height() * .43f);
         float unitSize = size * .40f;
         float gap = 12f;
@@ -403,21 +554,30 @@ public final class DashboardView extends View {
 
     private void drawVideoSurface(Canvas c, RectF r, boolean compact) {
         float radius = compact ? 20 : 0;
-        if (videoStreamAvailable) clear(c, r, radius);
-        else fill(c, Color.BLACK, r.left, r.top, r.right, r.bottom, radius);
-        if (compact) {
-            boolean pressed = "swap_view".equals(pressedAction);
-            stroke(c, pressed ? CYAN : Color.rgb(154, 185, 207),
-                    r.left, r.top, r.right, r.bottom, radius, pressed ? 2.5f : 1.5f);
-            text(c, "视频", r.left + 18, r.top + 35, 22, Color.WHITE, Paint.Align.LEFT, true);
-            if (!videoStreamAvailable) {
-                text(c, "等待视频流", r.centerX(), r.centerY() + 8, 19,
-                        MUTED, Paint.Align.CENTER, false);
+        if (videoStreamAvailable) {
+            clear(c, r, radius);
+            if (compact) {
+                fill(c, 0x99091a29, r.left + 12, r.top + 12, r.left + 142, r.top + 53, 10);
+                text(c, "实时画面", r.left + 77, r.top + 41, 22, Color.WHITE, Paint.Align.CENTER, true);
             }
-        } else if (!videoStreamAvailable) {
-            text(c, "等待视频流", r.centerX(), r.centerY() + 10, 29,
-                    MUTED, Paint.Align.CENTER, false);
+        } else {
+            fill(c, 0xff090e14, r.left, r.top, r.right, r.bottom, radius);
+            c.save();
+            c.translate(r.centerX(), r.centerY());
+            if (compact) c.scale(.59f, .59f);
+            stroke(c, 0xffbdc5cf, -54, -76, 17, -13, 8, 5);
+            paint.setStrokeWidth(5);
+            paint.setColor(0xffbdc5cf);
+            c.drawLine(17, -53, 49, -74, paint);
+            c.drawLine(49, -74, 49, -16, paint);
+            c.drawLine(49, -16, 17, -37, paint);
+            c.drawLine(-53, 4, 32, -92, paint);
+            text(c, "暂无视频画面", 0, 78, 48, Color.WHITE, Paint.Align.CENTER, true);
+            text(c, "正在自动重连…", 0, 147, 33, 0xffbdc5cf, Paint.Align.CENTER, false);
+            c.restore();
         }
+        if (compact) stroke(c, "swap_view".equals(pressedAction) ? CYAN : LIGHT_BORDER,
+                r.left, r.top, r.right, r.bottom, radius, 2);
     }
 
     private void drawTimeSeriesChart(Canvas c, RectF r, boolean compact, long nowMs) {
@@ -429,27 +589,28 @@ public final class DashboardView extends View {
         long anchor = roundRunning ? nowMs : Math.max(roundStartMs, roundStopMs);
         List<ThicknessPlot.Point> visible = ThicknessPlot.build(thicknessHistory.samples(),
                 roundStartMs > 0 ? Math.max(roundStartMs, startMs) : startMs,
-                Math.min(anchor, endMs));
+                thicknessHistory.isEmpty() ? endMs : Math.min(anchor, endMs));
 
-        float minY;
-        float maxY;
-        if (stats.count == 0) {
-            minY = 0f;
-            maxY = 10f;
-        } else {
-            // Keep a real zero baseline visible when a reading expires.
-            minY = Math.min(0f, stats.minimum);
-            maxY = stats.maximum + Math.max(.5f, Math.abs(stats.maximum) * .15f);
-            if (maxY - minY < 1f) maxY = minY + 1f;
-        }
-        // Include a still-held sample just outside the viewport before drawing axis ticks.
-        for (ThicknessPlot.Point point : visible) {
+        float margin = Math.max(1f, (stats.maximum - stats.minimum) * .3f);
+        float minY = stats.count == 0 ? 0 : (float) Math.floor(stats.minimum - margin);
+        float maxY = stats.count == 0 ? 10 : (float) Math.ceil(stats.maximum + margin);
+
+        int lastMeasured = -1;
+        for (int i = 0; i < visible.size(); i++) {
+            ThicknessPlot.Point point = visible.get(i);
+            if (point.measured) lastMeasured = i;
+            if (point.timeMs < startMs - ThicknessPlot.HOLD_MS) continue;
             minY = Math.min(minY, point.value);
-            maxY = Math.max(maxY, point.value + Math.max(.5f, Math.abs(point.value) * .15f));
+            maxY = Math.max(maxY, point.value);
+        }
+
+        // A return to zero can make the spread of real samples tiny relative to the axis.
+        if (stats.count > 0) {
+            maxY = Math.max(maxY, (float) Math.ceil(stats.maximum + (stats.maximum - minY) * .1f));
         }
 
         int divisionsX = compact ? 3 : 5;
-        int divisionsY = compact ? 2 : 5;
+        int divisionsY = compact ? 2 : 4;
         for (int i = 0; i <= divisionsX; i++) {
             float fraction = i / (float) divisionsX;
             float x = r.left + fraction * r.width();
@@ -459,7 +620,7 @@ public final class DashboardView extends View {
                 Paint.Align align = i == 0 ? Paint.Align.LEFT
                         : i == divisionsX ? Paint.Align.RIGHT : Paint.Align.CENTER;
                 long originMs = roundStartMs > 0 ? roundStartMs : startMs;
-                text(c, formatElapsed(Math.max(0, tickMs - originMs)), x, r.bottom + 31,
+                text(c, windowMs < 5000 ? formatElapsed(Math.max(0, tickMs - originMs)) : duration(Math.max(0, tickMs - originMs)), x, r.bottom + 31,
                         15, LIGHT_MUTED, align, false);
             }
         }
@@ -480,13 +641,13 @@ public final class DashboardView extends View {
 
         if (!compact) {
             c.save();
-            c.rotate(-90, r.left - 68, r.centerY());
-            text(c, "厚度 / μm", r.left - 68, r.centerY() + 7,
+            c.rotate(-90, r.left - 92, r.centerY());
+            text(c, "厚度 / μm", r.left - 92, r.centerY() + 7,
                     18, LIGHT_TEXT, Paint.Align.CENTER, false);
             c.restore();
         }
 
-        if (roundStartMs <= 0) return;
+        if (visible.isEmpty()) return;
         float[] xs = new float[visible.size()];
         float[] ys = new float[visible.size()];
         float[] slopes = new float[visible.size()];
@@ -520,7 +681,7 @@ public final class DashboardView extends View {
         paint.setStrokeCap(Paint.Cap.ROUND);
         paint.setColor(TEAL);
         int chartClip = c.save();
-        c.clipRect(r);
+        c.clipRect(r.left, r.top, r.right, r.bottom + paint.getStrokeWidth() / 2f);
         c.drawPath(path, paint);
         c.restoreToCount(chartClip);
         paint.setStyle(Paint.Style.FILL);
@@ -529,7 +690,10 @@ public final class DashboardView extends View {
         for (int i = 0; i < visible.size(); i++) {
             if (!visible.get(i).measured || xs[i] < r.left || xs[i] > r.right) continue;
             circle(c, Color.WHITE, xs[i], ys[i], 6f);
-            circle(c, LIGHT_RED, xs[i], ys[i], 4.5f);
+            boolean key = i == lastMeasured || visible.get(i).value == stats.minimum
+                    || visible.get(i).value == stats.maximum;
+            circle(c, key ? BLUE : TEAL, xs[i], ys[i], 5f);
+            if (!key || (i != lastMeasured && xs[i] > xs[lastMeasured] - 90)) continue;
             String label = String.format(Locale.CHINA, "%.1f", visible.get(i).value);
             float half = measureText(label, 18f, true) / 2f;
             float labelX = Math.max(r.left + half, Math.min(r.right - half, xs[i]));
@@ -538,10 +702,10 @@ public final class DashboardView extends View {
             float baseline = Math.max(r.top + 24f, ys[i] - 18f);
             fill(c, Color.argb(235, 253, 254, 255), labelX - half - 4f,
                     baseline - 22f, labelX + half + 4f, baseline + 3f, 4f);
-            paint.setColor(LIGHT_RED);
+            paint.setColor(BLUE);
             paint.setStrokeWidth(1f);
             c.drawLine(xs[i], ys[i] - 7f, labelX, baseline + 5f, paint);
-            text(c, label, labelX, baseline, 18f, LIGHT_RED, Paint.Align.CENTER, true);
+            text(c, label, labelX, baseline, 18f, BLUE, Paint.Align.CENTER, true);
             lastLabelRight = labelX + half;
         }
 
@@ -579,9 +743,10 @@ public final class DashboardView extends View {
     }
 
     private boolean isThicknessFresh(long nowMs) {
-        return lastThicknessDataMs > 0
-                && nowMs >= lastThicknessDataMs
-                && nowMs - lastThicknessDataMs < THICKNESS_HOLD_MS;
+        return roundRunning && lastSampleMs > 0 && nowMs >= lastSampleMs
+                && nowMs - lastSampleMs < THICKNESS_HOLD_MS
+                && (telemetry.linkState == TelemetrySnapshot.LinkState.DEMO || channelsFresh())
+                && (telemetry.readyMs == 0 || TelemetrySnapshot.fresh(nowMs, telemetry.readyMs));
     }
 
     private float displayedThickness(long nowMs) {
@@ -590,9 +755,14 @@ public final class DashboardView extends View {
             ThicknessHistory.Sample selected = thicknessHistory.nearest(
                     selectedSampleMs > 0 ? selectedSampleMs : end,
                     end - chartWindowMs, end);
-            return selected == null ? 0f : selected.value;
+            return selected == null ? Float.NaN : selected.value;
         }
-        return isThicknessFresh(nowMs) ? telemetry.thickness : 0f;
+        return isThicknessFresh(nowMs) ? lastValue : Float.NaN;
+    }
+
+    private String reading(long now) {
+        float value = displayedThickness(now);
+        return Float.isNaN(value) ? "0.0" : String.format(Locale.CHINA, "%.1f", value);
     }
 
     private long chartEndMs(long nowMs) {
@@ -615,7 +785,7 @@ public final class DashboardView extends View {
     }
 
     private long roundElapsedMs(long nowMs) {
-        if (roundStartMs <= 0) return 0;
+        if (roundStartMs <= 0 || roundPoints == 0) return 0;
         long end = roundRunning ? nowMs : Math.max(roundStartMs, roundStopMs);
         return Math.max(0, end - roundStartMs);
     }
@@ -630,12 +800,6 @@ public final class DashboardView extends View {
             return String.format(Locale.CHINA, "%02d:%02d:%02d.%d", hours, minutes, seconds, tenths);
         }
         return String.format(Locale.CHINA, "%02d:%02d.%d", minutes, seconds, tenths);
-    }
-
-    private void status(Canvas c, float x, int color, String label) {
-        circle(c, color, x, 42, 7);
-        text(c, label, x + 18, 51, 20,
-                videoPrimary ? TEXT : LIGHT_TEXT, Paint.Align.LEFT, false);
     }
 
     private static int statusColor(StatusTone tone, boolean light) {
@@ -653,12 +817,12 @@ public final class DashboardView extends View {
 
     private void drawBatteryStatus(Canvas c, float x, int percent, boolean light) {
         int muted = light ? LIGHT_MUTED : MUTED;
-        stroke(c, muted, x, 28, x + 31, 49, 4, 1.5f);
-        fill(c, muted, x + 32, 34, x + 36, 43, 1);
-        float width = 25f * Math.max(0, Math.min(100, percent)) / 100f;
+        stroke(c, muted, x, 28.5f, x + 37.5f, 53.5f, 4, 2.4f);
+        fill(c, muted, x + 41, 36, x + 44, 46, 1);
+        float width = 30f * Math.max(0, Math.min(100, percent)) / 100f;
         fill(c, statusColor(percent < 20 ? StatusTone.BAD : StatusTone.GOOD, light),
-                x + 3, 31, x + 3 + width, 46, 2);
-        text(c, "电量 " + percent + "%", x + 47, 51, 20,
+                x + 4, 32.5f, x + 4 + width, 49.5f, 2);
+        text(c, percent < 0 ? "—" : percent + "%", x + 54, 50, 23,
                 light ? LIGHT_TEXT : TEXT, Paint.Align.LEFT, false);
     }
 
@@ -680,10 +844,10 @@ public final class DashboardView extends View {
     private void register(String action, RectF area) { actions.put(action, new RectF(area)); }
 
     private void chartButton(Canvas c, String action, String label, float left, float right) {
-        RectF area = new RectF(left, 187, right, 232);
-        fill(c, Color.rgb(240, 250, 251), left, area.top, right, area.bottom, 10);
+        RectF area = new RectF(left, 217, right, 273);
+        fill(c, 0xffe5f6fb, left, area.top, right, area.bottom, 10);
         stroke(c, LIGHT_BORDER, left, area.top, right, area.bottom, 10, 1.2f);
-        text(c, label, area.centerX(), 217, 18, LIGHT_TEXT, Paint.Align.CENTER, true);
+        text(c, label, area.centerX(), 254, 22, LIGHT_TEXT, Paint.Align.CENTER, true);
         register(action, area);
     }
 
@@ -772,7 +936,12 @@ public final class DashboardView extends View {
             if (selected != null && selected.equals(released)
                     && SystemClock.uptimeMillis() - touchDownAt < 1200) {
                 performClick();
-                if ("swap_view".equals(selected)) {
+                if ("device_status".equals(selected)) {
+                    explainDevice();
+                } else if ("probe_status".equals(selected)) {
+                    DashboardView live = liveSource == null ? this : liveSource;
+                    showMessage(live.probeState(System.currentTimeMillis()).label);
+                } else if ("swap_view".equals(selected)) {
                     videoPrimary = !videoPrimary;
                     if (actionListener != null) {
                         actionListener.onAction(videoPrimary ? "video_primary" : "data_primary");
@@ -781,8 +950,6 @@ public final class DashboardView extends View {
                     chartLive = true;
                     historicalChartEndMs = 0;
                     selectedSampleMs = 0;
-                } else if ("chart_clear".equals(selected)) {
-                    clearDisplayedRound();
                 } else if ("chart_zoom_in".equals(selected)) {
                     zoomChart(2f, .5f);
                 } else if ("chart_zoom_out".equals(selected)) {

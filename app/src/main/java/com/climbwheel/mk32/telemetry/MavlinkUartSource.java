@@ -40,7 +40,7 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
     private final AtomicLong receivedBytes = new AtomicLong();
     private final AtomicLong transmittedBytes = new AtomicLong();
     private final AtomicLong parsedSnapshots = new AtomicLong();
-    private final MavlinkTelemetryDecoder decoder = new MavlinkTelemetryDecoder(this);
+    private MavlinkTelemetryDecoder decoder = new MavlinkTelemetryDecoder(this);
     private final SiyiChannelProtocol channelProtocol = new SiyiChannelProtocol();
     private ScheduledExecutorService executor;
     private volatile boolean running;
@@ -78,6 +78,7 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
         receivedBytes.set(0);
         transmittedBytes.set(0);
         parsedSnapshots.set(0);
+        decoder = new MavlinkTelemetryDecoder(this);
         channelProtocol.reset();
         lastChannelFrameAt = SystemClock.elapsedRealtime();
         sfStateKnown = false;
@@ -104,6 +105,7 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
         try {
             byte[] buffer = new byte[1024];
             int count;
+            long consumedThicknessMs = 0;
             while (running && (count = input.read(buffer)) >= 0) {
                 long total = receivedBytes.addAndGet(count);
                 Log.d(TAG, "RX " + count + " B (total " + total + "): "
@@ -113,11 +115,23 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
                     int[] channels = channelProtocol.accept(nextByte);
                     if (channels != null) {
                         lastChannelFrameAt = SystemClock.elapsedRealtime();
-                        updateSfState(channels[SiyiChannelProtocol.SF_CHANNEL_INDEX]);
+                        int sd = channels[SiyiChannelProtocol.SD_CHANNEL_INDEX];
+                        int sf = channels[SiyiChannelProtocol.SF_CHANNEL_INDEX];
+                        Listener target = listener;
+                        if (target != null) target.onChannels(SiyiChannelProtocol.lightLevel(sd),
+                                sf >= 900 && sf <= 2100 ? lastChannelFrameAt : 0);
+                        if (sf >= 900 && sf <= 2100) updateSfState(sf);
+                        else sfStateKnown = false;
                     }
                     TelemetrySnapshot snapshot = decoder.accept(nextByte);
                     if (snapshot != null) {
+                        long readingAt = snapshot.thicknessDataMs;
                         snapshot = withSfState(snapshot);
+                        // A heartbeat must not resurrect a reading discarded during channel loss.
+                        if (readingAt > 0 && readingAt == consumedThicknessMs) {
+                            snapshot = snapshot.buildUpon().thicknessDataMs(0).build();
+                        }
+                        consumedThicknessMs = readingAt;
                         lastSnapshot = snapshot;
                         long parsed = parsedSnapshots.incrementAndGet();
                         Log.d(TAG, "PARSED #" + parsed
@@ -181,14 +195,17 @@ public final class MavlinkUartSource implements TelemetrySource, MavlinkTelemetr
         TelemetrySnapshot.Builder update = previous.buildUpon()
                 .timestampMs(System.currentTimeMillis()).measureState(sfMeasureState());
         // A local switch event starts the round without contributing a measurement.
-        if (nextRun) update.thicknessDataMs(0);
+        update.thicknessDataMs(0);
         lastSnapshot = update.build();
         current.onTelemetry(lastSnapshot);
     }
 
     private TelemetrySnapshot withSfState(TelemetrySnapshot snapshot) {
         TelemetrySnapshot.MeasureState state = sfMeasureState();
-        return snapshot.measureState == state ? snapshot : snapshot.buildUpon().measureState(state).build();
+        TelemetrySnapshot.Builder out = snapshot.buildUpon().measureState(state);
+        if (!sfStateKnown || !sfRun || SystemClock.elapsedRealtime() - lastChannelFrameAt >= CHANNEL_FRAME_TIMEOUT_MS
+                || !snapshot.canAcceptReading(System.currentTimeMillis())) out.thicknessDataMs(0);
+        return out.build();
     }
 
     private TelemetrySnapshot.MeasureState sfMeasureState() {

@@ -22,6 +22,7 @@ public interface TelemetrySource {
 
     interface Listener {
         void onTelemetry(TelemetrySnapshot snapshot);
+        default void onChannels(int light, long receivedAt) { }
         void onError(String message, Throwable error);
     }
 

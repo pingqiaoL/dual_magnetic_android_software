@@ -27,6 +27,8 @@ public final class MavlinkTelemetryDecoder {
     public TelemetrySnapshot accept(int value) {
         MavlinkMessage message = parser.accept(value);
         if (message == null) return null;
+        if (message.systemId != MavlinkEncoder.NX_SYSTEM_ID
+                || message.componentId != MavlinkEncoder.NX_COMPONENT_ID) return null;
         TelemetrySnapshot.Builder b = state.buildUpon()
                 .timestampMs(System.currentTimeMillis())
                 .linkState(TelemetrySnapshot.LinkState.CONNECTED);
@@ -50,17 +52,16 @@ public final class MavlinkTelemetryDecoder {
         return state;
     }
 
-    private static boolean heartbeat(MavlinkMessage message, TelemetrySnapshot.Builder b, long now) {
+    private boolean heartbeat(MavlinkMessage message, TelemetrySnapshot.Builder b, long now) {
         byte[] p = message.payload;
         if (p.length < 9) return false;
-        if (message.systemId != MavlinkEncoder.NX_SYSTEM_ID
-                || message.componentId != MavlinkEncoder.NX_COMPONENT_ID) return false;
         int baseMode = u8(p, 6);
         int systemStatus = u8(p, 7);
         b.nxHeartbeatMs(now);
         if (systemStatus >= 5) {
-            b.vehicleState(TelemetrySnapshot.VehicleState.EXCEPTION).faultCode(systemStatus);
-        } else {
+            b.vehicleState(TelemetrySnapshot.VehicleState.EXCEPTION).vehicleStateMs(now);
+        } else if (u8(p, 4) != 18 && state.vehicleStateMs == 0) {
+            // An onboard computer heartbeat (type 18) has no chassis arm information.
             b.vehicleState((baseMode & 0x80) != 0
                     ? TelemetrySnapshot.VehicleState.UNLOCKED
                     : TelemetrySnapshot.VehicleState.LOCKED);
@@ -112,13 +113,13 @@ public final class MavlinkTelemetryDecoder {
     private static boolean localPosition(byte[] p, TelemetrySnapshot.Builder b) {
         if (p.length < 28) return false;
         float vx = f32(p, 16), vy = f32(p, 20), vz = f32(p, 24);
-        b.speed((float) Math.sqrt(vx * vx + vy * vy + vz * vz));
+        b.speedMs(System.currentTimeMillis()).speed((float) Math.sqrt(vx * vx + vy * vy + vz * vz));
         return true;
     }
 
     private static boolean vfrHud(byte[] p, TelemetrySnapshot.Builder b) {
         if (p.length < 20) return false;
-        b.speed(f32(p, 4));
+        b.speedMs(System.currentTimeMillis()).speed(f32(p, 4));
         return true;
     }
 
@@ -130,23 +131,33 @@ public final class MavlinkTelemetryDecoder {
     }
 
     private static boolean namedFloat(byte[] p, TelemetrySnapshot.Builder b, long now) {
-        if (p.length < 18) return false;
+        if (p.length < 9) return false;
+        // MAVLink 2 can omit trailing zeros from a short named field.
+        if (p.length < 18) p = java.util.Arrays.copyOf(p, 18);
         return applyNamed(name(p, 8, 10), f32(p, 4), b, now);
     }
 
     private static boolean namedInt(byte[] p, TelemetrySnapshot.Builder b, long now) {
-        if (p.length < 18) return false;
+        if (p.length < 9) return false;
+        // MAVLink 2 can omit trailing zeros from a short named field.
+        if (p.length < 18) p = java.util.Arrays.copyOf(p, 18);
         return applyNamed(name(p, 8, 10), i32(p, 4), b, now);
     }
 
     private static boolean applyNamed(String rawName, float value, TelemetrySnapshot.Builder b, long now) {
+        if (Float.isNaN(value) || Float.isInfinite(value)) return false;
         String name = rawName.toUpperCase(Locale.US);
         switch (name) {
-            case "THICKNESS": b.thickness(value).thicknessDataMs(now); break;
+            case "THICKNESS":
+                b.thickness(value).thicknessDataMs(now);
+                return true;
+            case "MEAS_READY":
+                b.readyMs(value == 1f ? now : -now);
+                return true;
             case "THICK_MAX": b.maximum(value); break;
             case "THICK_MIN": b.minimum(value); break;
             case "THICK_AVG": b.average(value); break;
-            case "SPEED": b.speed(value); break;
+            case "SPEED": b.speedMs(now).speed(value); break;
             case "VEH_BATT": b.vehicleBattery(Math.round(value)); break;
             case "RC_BATT": b.remoteBattery(Math.round(value)); return true;
             case "FAULT": b.faultCode(Math.round(value)); break;
@@ -155,18 +166,18 @@ public final class MavlinkTelemetryDecoder {
                         : TelemetrySnapshot.MeasureState.STOPPED); break;
             case "SCAN_SIDE": b.scanSide(value > 0.5f ? "B" : "A"); break;
             case "STM_LINK":
-                b.stm32Connected(value > 0.5f);
+                b.stmLinkMs(now).stm32Connected(value > 0.5f);
                 if (value > 0.5f) b.stm32DataMs(now);
                 return true;
             case "VEH_STATE":
-                int state = Math.round(value);
-                b.vehicleState(state == 2 ? TelemetrySnapshot.VehicleState.UNLOCKED
+                int state = value == 2f ? 2 : value == 1f ? 1 : 0;
+                b.vehicleStateMs(now).vehicleState(state == 2 ? TelemetrySnapshot.VehicleState.UNLOCKED
                         : state == 1 ? TelemetrySnapshot.VehicleState.LOCKED
                         : TelemetrySnapshot.VehicleState.EXCEPTION);
                 return true;
             default: return false;
         }
-        b.stm32Connected(true).stm32DataMs(now);
+
         return true;
     }
 
@@ -178,8 +189,7 @@ public final class MavlinkTelemetryDecoder {
         if (count <= 0) return false;
         float[] wave = new float[count];
         for (int i = 0; i < count; i++) wave[i] = f32(p, 20 + i * 4);
-        b.scanSide("WAVE_B".equals(name) ? "B" : "A").waveform(wave)
-                .stm32Connected(true).stm32DataMs(now);
+        b.scanSide("WAVE_B".equals(name) ? "B" : "A").waveform(wave);
         return true;
     }
 

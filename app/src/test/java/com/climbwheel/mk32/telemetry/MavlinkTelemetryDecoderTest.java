@@ -81,6 +81,40 @@ public final class MavlinkTelemetryDecoderTest {
         assertEquals(7, recovered.faultCode);
     }
 
+    @Test public void onboardHeartbeatCannotOverrideExplicitVehicleFeedback() {
+        MavlinkTelemetryDecoder d = new MavlinkTelemetryDecoder();
+        byte[] p = new byte[]{0,0,0,0,18,8,0,3,3};
+        assertEquals(0, feed(d, mav1(0,50,p)).vehicleStateMs);
+        feed(d, mav1(252,44,little(18).putInt(0).putInt(2).put(fixedName("VEH_STATE")).array()));
+        TelemetrySnapshot s = feed(d, mav1(0,50,p));
+        assertEquals(TelemetrySnapshot.VehicleState.UNLOCKED, s.vehicleState);
+        assertTrue(s.hasVehicleFeedback(s.nxHeartbeatMs));
+        assertTrue(!s.hasVehicleFeedback(s.nxHeartbeatMs + 3500));
+    }
+
+    @Test public void thicknessDoesNotEstablishBoardLink() {
+        MavlinkTelemetryDecoder d = new MavlinkTelemetryDecoder();
+        feed(d, mav1(252,44,little(18).putInt(0).putInt(0).put(fixedName("STM_LINK")).array()));
+        TelemetrySnapshot s = feed(d, mav1(251,170,little(18).putInt(0).putFloat(12).put(fixedName("THICKNESS")).array()));
+        assertTrue(!s.stm32Connected);
+    }
+
+    @Test public void explicitReadinessExpiresAndBlocksOldSamples() {
+        TelemetrySnapshot s = TelemetrySnapshot.builder().readyMs(1000).thicknessDataMs(1100).build();
+        assertTrue(s.canAcceptReading(1200));
+        assertTrue(!s.canAcceptReading(4500));
+        assertTrue(!s.buildUpon().readyMs(-1000).build().canAcceptReading(1200));
+        assertTrue(!s.buildUpon().thicknessDataMs(900).build().canAcceptReading(1200));
+    }
+
+    @Test public void acceptsTrimmedMavlink2FieldAndRejectsNonfiniteValues() {
+        MavlinkTelemetryDecoder d = new MavlinkTelemetryDecoder();
+        byte[] body = little(17).putInt(1).putFloat(0f).put("THICKNESS".getBytes(StandardCharsets.US_ASCII)).array();
+        assertTrue(feed(d, mav2(251,170,body)).thicknessDataMs > 0);
+        assertNull(feed(d, mav1(251,170,little(18).putInt(1).putFloat(Float.NaN)
+                .put(fixedName("THICKNESS")).array())));
+    }
+
     private static TelemetrySnapshot feed(MavlinkTelemetryDecoder decoder, byte[] bytes) {
         TelemetrySnapshot last = null;
         for (byte value : bytes) {

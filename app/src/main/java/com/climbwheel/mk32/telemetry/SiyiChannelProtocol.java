@@ -3,9 +3,16 @@ package com.climbwheel.mk32.telemetry;
 /** Minimal MK32 data-link SDK support for requesting and decoding RC channels. */
 final class SiyiChannelProtocol {
     static final int CHANNEL_COUNT = 16;
+    static final int SD_CHANNEL_INDEX = 7;
     static final int SF_CHANNEL_INDEX = 9;
     static final int REQUEST_10_HZ = 4;
     static final int REQUEST_DISABLED = 0;
+
+    // CH8 SDK values, independent of SBUS channel reversal.
+    static int lightLevel(int value) {
+        if (value < 900 || value > 2100) return -1;
+        return value <= 1250 ? 0 : value >= 1750 ? 2 : 1;
+    }
 
     private static final int HEADER_SIZE = 8;
     private static final int CRC_SIZE = 2;

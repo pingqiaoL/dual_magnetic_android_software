@@ -65,6 +65,20 @@ public final class ThicknessPlotTest {
         assertEquals(18000, points.get(points.size() - 1).timeMs);
     }
 
+    @Test public void onlyRealZeroCountsInStatistics() {
+        ThicknessHistory history = history();
+        history.add(5000, 0f);
+        List<ThicknessPlot.Point> points = ThicknessPlot.build(history.samples(), 1000, 8000);
+        int realZeros = 0;
+        for (ThicknessPlot.Point point : points) {
+            if (point.measured && point.value == 0f) realZeros++;
+        }
+        assertEquals(1, realZeros);
+        ThicknessHistory.Stats stats = history.stats(1000, 8000);
+        assertEquals(2, stats.count);
+        assertEquals(4.1f, stats.average, 0.001f);
+    }
+
     @Test public void emptyRoundDisplaysZeroWithoutRealDots() {
         ThicknessHistory history = new ThicknessHistory();
         List<ThicknessPlot.Point> points = ThicknessPlot.build(history.samples(), 1000, 3000);

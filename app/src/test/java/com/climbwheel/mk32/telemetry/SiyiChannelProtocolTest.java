@@ -9,6 +9,15 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public final class SiyiChannelProtocolTest {
+    @Test public void sdLampUsesCh8AndRejectsInvalidValues() {
+        assertEquals(7, SiyiChannelProtocol.SD_CHANNEL_INDEX);
+        assertEquals(-1, SiyiChannelProtocol.lightLevel(0));
+        assertEquals(0, SiyiChannelProtocol.lightLevel(1050));
+        assertEquals(1, SiyiChannelProtocol.lightLevel(1500));
+        assertEquals(2, SiyiChannelProtocol.lightLevel(1950));
+        assertEquals(-1, SiyiChannelProtocol.lightLevel(2200));
+    }
+
     @Test public void requestMatchesMk32ManualExample() {
         assertArrayEquals(hex("55 66 01 01 00 00 00 42 02 B5 C0"),
                 SiyiChannelProtocol.requestChannels(2));

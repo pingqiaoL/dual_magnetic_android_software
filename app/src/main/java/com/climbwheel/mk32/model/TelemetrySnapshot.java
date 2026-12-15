@@ -23,6 +23,10 @@ public final class TelemetrySnapshot {
     public final float[] waveform;
     public final VehicleState vehicleState;
     public final boolean stm32Connected;
+    public final long vehicleStateMs;
+    public final long speedMs;
+    public final long readyMs;
+    public final long stmLinkMs;
     public final long nxHeartbeatMs;
     public final long stm32DataMs;
     public final long duplexConfirmedMs;
@@ -45,10 +49,29 @@ public final class TelemetrySnapshot {
         waveform = Arrays.copyOf(b.waveform, b.waveform.length);
         vehicleState = b.vehicleState;
         stm32Connected = b.stm32Connected;
+        vehicleStateMs = b.vehicleStateMs;
+        speedMs = b.speedMs;
+        readyMs = b.readyMs;
+        stmLinkMs = b.stmLinkMs;
         nxHeartbeatMs = b.nxHeartbeatMs;
         stm32DataMs = b.stm32DataMs;
         duplexConfirmedMs = b.duplexConfirmedMs;
         thicknessDataMs = b.thicknessDataMs;
+    }
+
+    public static boolean fresh(long now, long stamp) {
+        return stamp > 0 && stamp <= now && now - stamp < 3500;
+    }
+
+    // Older Orin builds only forward THICKNESS, without a separate readiness flag.
+    public boolean canAcceptReading(long now) {
+        return readyMs == 0 || (fresh(now, readyMs) && thicknessDataMs >= readyMs);
+    }
+
+    public boolean hasVehicleFeedback(long now) {
+        return fresh(now, nxHeartbeatMs) && fresh(now, vehicleStateMs)
+                && vehicleState != VehicleState.EXCEPTION && faultCode == 0
+                && (stmLinkMs == 0 || (stm32Connected && fresh(now, stmLinkMs)));
     }
 
     public static Builder builder() { return new Builder(); }
@@ -60,6 +83,10 @@ public final class TelemetrySnapshot {
                 .speed(speed).vehicleBattery(vehicleBattery).remoteBattery(remoteBattery)
                 .faultCode(faultCode).scanSide(scanSide).waveform(waveform)
                 .vehicleState(vehicleState).stm32Connected(stm32Connected)
+                .vehicleStateMs(vehicleStateMs)
+                .speedMs(speedMs)
+                .readyMs(readyMs)
+                .stmLinkMs(stmLinkMs)
                 .nxHeartbeatMs(nxHeartbeatMs).stm32DataMs(stm32DataMs)
                 .duplexConfirmedMs(duplexConfirmedMs).thicknessDataMs(thicknessDataMs);
     }
@@ -80,6 +107,10 @@ public final class TelemetrySnapshot {
         private float[] waveform = new float[0];
         private VehicleState vehicleState = VehicleState.EXCEPTION;
         private boolean stm32Connected;
+        private long vehicleStateMs;
+        private long speedMs;
+        private long readyMs;
+        private long stmLinkMs;
         private long nxHeartbeatMs;
         private long stm32DataMs;
         private long duplexConfirmedMs;
@@ -100,6 +131,10 @@ public final class TelemetrySnapshot {
         public Builder waveform(float[] v) { waveform = v == null ? new float[0] : Arrays.copyOf(v, v.length); return this; }
         public Builder vehicleState(VehicleState v) { vehicleState = v == null ? VehicleState.EXCEPTION : v; return this; }
         public Builder stm32Connected(boolean v) { stm32Connected = v; return this; }
+        public Builder vehicleStateMs(long v) { vehicleStateMs = v; return this; }
+        public Builder speedMs(long v) { speedMs = v; return this; }
+        public Builder readyMs(long v) { readyMs = v; return this; }
+        public Builder stmLinkMs(long v) { stmLinkMs = v; return this; }
         public Builder nxHeartbeatMs(long v) { nxHeartbeatMs = v; return this; }
         public Builder stm32DataMs(long v) { stm32DataMs = v; return this; }
         public Builder duplexConfirmedMs(long v) { duplexConfirmedMs = v; return this; }

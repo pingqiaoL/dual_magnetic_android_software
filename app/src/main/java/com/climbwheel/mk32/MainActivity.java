@@ -19,7 +19,9 @@ import android.view.Gravity;
 import android.graphics.Color;
 import android.widget.FrameLayout;
 import android.widget.BaseAdapter;
-import android.widget.Button;
+import android.widget.PopupMenu;
+import android.graphics.drawable.GradientDrawable;
+import android.util.TypedValue;
 import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
@@ -79,6 +81,7 @@ public final class MainActivity extends Activity implements TelemetrySource.List
     private Dialog historyDialog;
     private DashboardView historyDashboard;
     private boolean localRecording;
+    private boolean demoWaveTest;
     private long lastRecordedThicknessMs;
     private long recordingRoundStartMs;
     private TelemetrySnapshot.MeasureState lastMeasurementState = TelemetrySnapshot.MeasureState.STOPPED;
@@ -109,7 +112,6 @@ public final class MainActivity extends Activity implements TelemetrySource.List
 
         dashboard = new DashboardView(this);
         dashboard.setActionListener(this);
-        dashboard.setLocalRecording(false);
         dashboard.setRemoteBattery(readRemoteBatteryPercent());
         rootView = new FrameLayout(this);
         rootView.setBackgroundColor(Color.BLACK);
@@ -155,11 +157,10 @@ public final class MainActivity extends Activity implements TelemetrySource.List
         });
         rootView.post(this::updateVideoLayout);
 
-        boolean demoWaveTest = BuildConfig.DEBUG
+        demoWaveTest = BuildConfig.DEBUG
                 && getIntent().getBooleanExtra("demo_wave_test", false);
         MavlinkUartSource uart = new MavlinkUartSource(MavlinkUartSource.DEFAULT_DEVICE);
-        telemetrySource = demoWaveTest ? new DemoTelemetrySource(true)
-                : uart.exists() ? uart : new DemoTelemetrySource();
+        telemetrySource = demoWaveTest ? new DemoTelemetrySource(true) : uart;
         if (demoWaveTest) dashboard.showMessage("虚拟波形验证：将自动执行两轮测厚");
     }
 
@@ -204,6 +205,10 @@ public final class MainActivity extends Activity implements TelemetrySource.List
         super.onDestroy();
     }
 
+    @Override public void onChannels(int light, long at) {
+        runOnUiThread(() -> dashboard.setChannels(light, at));
+    }
+
     @Override public void onTelemetry(TelemetrySnapshot snapshot) {
         int remoteBattery = readRemoteBatteryPercent();
         TelemetrySnapshot displayed = remoteBattery >= 0
@@ -221,12 +226,12 @@ public final class MainActivity extends Activity implements TelemetrySource.List
                 lastRecordedThicknessMs = 0;
                 recordingRoundStartMs = displayed.timestampMs;
                 localRecording = true;
-                dashboard.setLocalRecording(true);
             }
-            if (localRecording
+            if (localRecording && !stopped
                     && !Float.isNaN(displayed.thickness) && !Float.isInfinite(displayed.thickness)
                     && displayed.thicknessDataMs >= recordingRoundStartMs
                     && displayed.thicknessDataMs > lastRecordedThicknessMs) {
+                if (lastRecordedThicknessMs == 0) recordingRoundStartMs = displayed.thicknessDataMs;
                 lastRecordedThicknessMs = displayed.thicknessDataMs;
                 appendSample(displayed, "DATA");
             }
@@ -234,7 +239,6 @@ public final class MainActivity extends Activity implements TelemetrySource.List
             if (historyDashboard != null) historyDashboard.updateDeviceStatus(displayed);
             if (stopped) {
                 localRecording = false;
-                dashboard.setLocalRecording(false);
                 if (recordedRows.isEmpty()) {
                     dashboard.showMessage("本轮测厚已结束，没有有效数据");
                 } else {
@@ -348,10 +352,10 @@ public final class MainActivity extends Activity implements TelemetrySource.List
                 rootView.getHeight() / DESIGN_HEIGHT);
         float offsetX = (rootView.getWidth() - DESIGN_WIDTH * scale) / 2f;
         float offsetY = (rootView.getHeight() - DESIGN_HEIGHT * scale) / 2f;
-        float left = videoPrimary ? 0f : 1190f;
-        float top = videoPrimary ? 82f : 650f;
-        float right = videoPrimary ? 1600f : 1572f;
-        float bottom = videoPrimary ? 1000f : 968f;
+        float left = videoPrimary ? 0f : 1120f;
+        float top = videoPrimary ? 82f : 698f;
+        float right = videoPrimary ? 1600f : 1560f;
+        float bottom = videoPrimary ? 1000f : 946f;
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) videoSurface.getLayoutParams();
         params.width = Math.max(1, Math.round((right - left) * scale));
         params.height = Math.max(1, Math.round((bottom - top) * scale));
@@ -384,7 +388,7 @@ public final class MainActivity extends Activity implements TelemetrySource.List
     private File outputDirectory() throws IOException {
         File root = getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS);
         if (root == null) root = getFilesDir();
-        File directory = new File(root, "ClimbWheel");
+        File directory = new File(root, demoWaveTest ? "ClimbWheelDemo" : "ClimbWheel");
         if (!directory.exists() && !directory.mkdirs()) {
             throw new IOException("无法创建目录 " + directory.getAbsolutePath());
         }
@@ -407,7 +411,7 @@ public final class MainActivity extends Activity implements TelemetrySource.List
                 if (!pending.renameTo(destination)) throw new IOException("文件保存未完成");
                 runOnUiThread(() -> {
                     lastSavedFile = destination;
-                    dashboard.showMessage("已保存");
+                    dashboard.showMessage("数据已保存 · " + rows.size() + " 点");
                 });
             } catch (IOException e) {
                 runOnUiThread(() -> dashboard.showMessage("保存失败：" + e.getMessage()));
@@ -426,82 +430,191 @@ public final class MainActivity extends Activity implements TelemetrySource.List
                     int order = Long.compare(right.lastModified(), left.lastModified());
                     return order != 0 ? order : right.getName().compareTo(left.getName());
                 });
-                SimpleDateFormat displayTime = new SimpleDateFormat("yyyy-MM-dd  HH:mm:ss", Locale.CHINA);
-                SimpleDateFormat storedTime = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.CHINA);
-                String[] labels = new String[files.length];
+                String[][] rows = new String[files.length][4];
+                SimpleDateFormat date = new SimpleDateFormat("yyyy-MM-dd  HH:mm:ss", Locale.CHINA);
                 for (int i = 0; i < files.length; i++) {
-                    Date date = new Date(files[i].lastModified());
-                    try {
-                        Date parsed = storedTime.parse(files[i].getName().substring(5, 20));
-                        if (parsed != null) date = parsed;
-                    } catch (java.text.ParseException | IndexOutOfBoundsException ignored) { }
-                    labels[i] = displayTime.format(date) + "    "
-                            + String.format(Locale.CHINA, "%.1f KB", files[i].length() / 1024f);
+                    try (FileReader reader = new FileReader(files[i])) {
+                        SavedMeasurement data = SavedMeasurement.read(reader);
+                        double sum = 0;
+                        for (float value : data.values) sum += value;
+                        rows[i] = new String[]{date.format(new Date(data.startMs)),
+                                DashboardView.duration(data.endMs - data.startMs),
+                                data.values.length + " 点", String.format(Locale.CHINA, "%.1f μm",
+                                sum / data.values.length)};
+                    } catch (IOException e) {
+                        rows[i] = new String[]{date.format(new Date(files[i].lastModified())),
+                                "—", "—", "无法读取"};
+                    }
                 }
-                runOnUiThread(() -> {
-                    if (isFinishing() || isDestroyed()) return;
-                    AlertDialog.Builder builder = new AlertDialog.Builder(this)
-                            .setTitle("历史数据")
-                            .setNegativeButton("关闭", null);
-                    if (files.length == 0) builder.setMessage("暂无保存记录");
-                    else {
-                        ListView list = new ListView(this);
-                        list.setAdapter(new BaseAdapter() {
-                            @Override public int getCount() { return files.length; }
-                            @Override public Object getItem(int position) { return files[position]; }
-                            @Override public long getItemId(int position) { return position; }
-                            @Override public View getView(int position, View recycled, ViewGroup parent) {
-                                LinearLayout row = new LinearLayout(MainActivity.this);
-                                row.setGravity(Gravity.CENTER_VERTICAL);
-                                int pad = Math.round(14 * getResources().getDisplayMetrics().density);
-                                row.setPadding(pad, pad / 2, pad, pad / 2);
-                                TextView label = new TextView(MainActivity.this);
-                                label.setText(labels[position]);
-                                label.setTextSize(18);
-                                label.setTextColor(Color.rgb(25, 42, 55));
-                                label.setPadding(0, pad, pad, pad);
-                                label.setContentDescription("查看记录 " + files[position].getName());
-                                row.addView(label, new LinearLayout.LayoutParams(0,
-                                        ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-                                Button delete = new Button(MainActivity.this);
-                                delete.setText("删除");
-                                delete.setTextColor(Color.rgb(218, 57, 70));
-                                delete.setContentDescription("删除记录 " + files[position].getName());
-                                row.addView(delete, new LinearLayout.LayoutParams(
-                                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                                        ViewGroup.LayoutParams.WRAP_CONTENT));
-                                View.OnClickListener open = view -> {
-                                    if (historyDialog != null) historyDialog.dismiss();
-                                    openSavedMeasurement(files[position]);
-                                };
-                                row.setOnClickListener(open);
-                                label.setOnClickListener(open);
-                                delete.setOnClickListener(view -> {
-                                    if (historyDialog != null) historyDialog.dismiss();
-                                    confirmDeleteMeasurement(files[position]);
-                                });
-                                return row;
-                            }
-                        });
-                        builder.setView(list);
-                    }
-                    AlertDialog dialog = builder.create();
-                    historyDialog = dialog;
-                    dialog.setOnDismissListener(ignored -> {
-                        if (historyDialog == dialog) historyDialog = null;
-                        refreshSystemUi();
-                    });
-                    dialog.show();
-                    if (dialog.getWindow() != null) {
-                        dialog.getWindow().getDecorView().setSystemUiVisibility(IMMERSIVE_FLAGS);
-                        dialog.getWindow().setLayout((int) (dashboard.getWidth() * .72f),
-                                files.length > 0 ? (int) (dashboard.getHeight() * .75f)
-                                        : WindowManager.LayoutParams.WRAP_CONTENT);
-                    }
-                });
+                runOnUiThread(() -> displayHistory(files, rows));
             } catch (IOException error) {
                 runOnUiThread(() -> dashboard.showMessage("读取失败：" + error.getMessage()));
             }
+        });
+    }
+
+    private int px(int units) {
+        return Math.round(units * Math.min(dashboard.getWidth() / 1280f, dashboard.getHeight() / 800f));
+    }
+
+    private TextView cell(LinearLayout row, String title, int size, int color, float weight) {
+        TextView label = new TextView(this);
+        label.setSingleLine();
+        label.setGravity(Gravity.CENTER_VERTICAL | (row.getChildCount() == 0 ? Gravity.START : Gravity.CENTER_HORIZONTAL));
+        label.setTextColor(color);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_PX, px(size));
+        label.setText(title);
+        row.addView(label, new LinearLayout.LayoutParams(0, -1, weight));
+        return label;
+    }
+
+    private GradientDrawable rounded(int color, int radius) {
+        GradientDrawable shape = new GradientDrawable();
+        shape.setColor(color);
+        shape.setCornerRadius(px(radius));
+        return shape;
+    }
+
+    private LinearLayout line(LinearLayout panel, int height) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        panel.addView(row, new LinearLayout.LayoutParams(-1, px(height)));
+        return row;
+    }
+
+    private void displayHistory(File[] files, String[][] rows) {
+        if (isFinishing() || isDestroyed() || historyDialog != null) return;
+        final int ink = 0xff14273a, muted = 0xff506174, blue = 0xff006acb;
+        final float[] weights = {32, 15, 15, 18};
+        Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(px(32), px(10), px(32), px(8));
+        panel.setBackground(rounded(Color.WHITE, 24));
+        LinearLayout head = line(panel, 79);
+        cell(head, "历史数据", 34, ink, 8).setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        cell(head, "关闭", 24, blue, 1).setOnClickListener(v -> dialog.dismiss());
+        LinearLayout titles = line(panel, 54);
+        String[] labels = {"开始时间", "测量时长", "有效点数", "平均厚度"};
+        for (int j = 0; j < 4; j++) cell(titles, labels[j], 19, muted, weights[j]);
+        cell(titles, "", 19, muted, 20);
+        line(panel, 1).setBackgroundColor(0xffdce3e9);
+        ListView list = new ListView(this);
+        list.setDivider(new android.graphics.drawable.ColorDrawable(0xffdce3e9));
+        list.setDividerHeight(px(1));
+        list.setAdapter(new BaseAdapter() {
+            @Override public int getCount() { return files.length; }
+            @Override public File getItem(int i) { return files[i]; }
+            @Override public long getItemId(int i) { return i; }
+            @Override public View getView(int i, View reuse, ViewGroup parent) {
+                LinearLayout row = new LinearLayout(MainActivity.this);
+                row.setLayoutParams(new android.widget.AbsListView.LayoutParams(-1, px(78)));
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                for (int j = 0; j < 4; j++) cell(row, rows[i][j], j == 0 ? 20 : 22, ink, weights[j]);
+                TextView view = cell(row, "查看", 21, blue, 13);
+                view.getLayoutParams().height = px(48);
+                view.setBackground(rounded(0xffe4f3ff, 12));
+                View.OnClickListener open = v -> {
+                    dialog.dismiss();
+                    openSavedMeasurement(files[i]);
+                };
+                row.setOnClickListener(open);
+                view.setOnClickListener(open);
+                TextView more = cell(row, "•••", 20, muted, 7);
+                more.setContentDescription("更多操作 " + rows[i][0]);
+                more.setOnClickListener(v -> {
+                    PopupMenu menu = new PopupMenu(MainActivity.this, v);
+                    menu.getMenu().add("导出 CSV").setOnMenuItemClickListener(item -> {
+                        exportCsv(files[i]);
+                        return true;
+                    });
+                    menu.getMenu().add("删除").setOnMenuItemClickListener(item -> {
+                        dialog.dismiss();
+                        confirmDeleteMeasurement(files[i]);
+                        return true;
+                    });
+                    menu.show();
+                });
+                return row;
+            }
+        });
+        if (files.length == 0) {
+            TextView empty = new TextView(this);
+            empty.setText("暂无保存记录");
+            empty.setGravity(Gravity.CENTER);
+            panel.addView(empty, new LinearLayout.LayoutParams(-1, 0, 1));
+        } else {
+            panel.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+        }
+        line(panel, 1).setBackgroundColor(0xffdce3e9);
+        LinearLayout footer = line(panel, 65);
+        TextView state = cell(footer, "", 18, muted, 4);
+        cell(footer, "共 " + files.length + " 条记录", 18, muted, 1);
+        Runnable ticker = new Runnable() {
+            @Override public void run() {
+                if (!dialog.isShowing()) return;
+                String label = dashboard.recordingLabel();
+                boolean recording = "正在记录".equals(label);
+                state.setText(recording ? "●  本轮仍在记录" : label);
+                state.setTextColor(recording ? 0xff007849 : muted);
+                state.postDelayed(this, 500);
+            }
+        };
+        dialog.setContentView(panel);
+        historyDialog = dialog;
+        dialog.setOnDismissListener(d -> {
+            state.removeCallbacks(ticker);
+            if (historyDialog == dialog) historyDialog = null;
+            refreshSystemUi();
+        });
+        Window window = dialog.getWindow();
+        window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+        window.setDimAmount(.46f);
+        window.getDecorView().setSystemUiVisibility(IMMERSIVE_FLAGS);
+        dialog.show();
+        window.setLayout(px(965), px(532));
+        ticker.run();
+    }
+
+    private File pendingExport;
+    private static final int EXPORT_CSV = 310;
+
+    private void exportCsv(File file) {
+        if (localRecording) {
+            android.widget.Toast.makeText(this, "请先结束本轮测量再导出", android.widget.Toast.LENGTH_SHORT).show();
+            return;
+        }
+        pendingExport = file;
+        Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType("text/csv").putExtra(Intent.EXTRA_TITLE, file.getName());
+        try {
+            startActivityForResult(save, EXPORT_CSV);
+        } catch (android.content.ActivityNotFoundException e) {
+            pendingExport = null;
+            android.widget.Toast.makeText(this, "系统未安装文件选择器", android.widget.Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != EXPORT_CSV) return;
+        File source = pendingExport;
+        pendingExport = null;
+        if (source == null || result != RESULT_OK || data == null || data.getData() == null) return;
+        fileExecutor.execute(() -> {
+            String message;
+            try (FileInputStream in = new FileInputStream(source);
+                 java.io.OutputStream out = getContentResolver().openOutputStream(data.getData())) {
+                if (out == null) throw new IOException("无法写入");
+                byte[] buffer = new byte[8192];
+                for (int n; (n = in.read(buffer)) > 0;) out.write(buffer, 0, n);
+                message = "CSV 已导出";
+            } catch (IOException | SecurityException e) {
+                message = "导出失败";
+            }
+            String text = message;
+            runOnUiThread(() -> android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show());
         });
     }
 
@@ -563,6 +676,7 @@ public final class MainActivity extends Activity implements TelemetrySource.List
                     if (isFinishing() || isDestroyed()) return;
                     Dialog dialog = new Dialog(this, android.R.style.Theme_Material_Light_NoActionBar_Fullscreen);
                     DashboardView viewer = new DashboardView(this);
+                    viewer.followStatus(dashboard);
                     viewer.setSavedMeasurement(measurement, latestSnapshot);
                     viewer.setRemoteBattery(readRemoteBatteryPercent());
                     viewer.setActionListener(action -> {

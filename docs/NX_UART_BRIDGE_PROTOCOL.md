@@ -39,7 +39,7 @@ MK32 SA 拨杆 ──无线遥控──> 天空端 S.Bus OUT ──100000 8E2─
 | 消息 | 方向 | 周期/超时 | 作用 |
 |---|---|---|---|
 | `HEARTBEAT` | MK32 → NX | 1 Hz | NX 判断地面应用在线 |
-| `HEARTBEAT` | NX → MK32 | 1 Hz；3.5 s 超时 | MK32 显示“遥控器已连接/NX 下行正常” |
+| `HEARTBEAT` | NX → MK32 | 1 Hz；3.5 s 超时 | 刷新机载心跳时间，互联就绪还需车辆反馈等条件 |
 | `PING` | MK32 → NX → MK32 | 2 s | 确认上行、下行均正常；当前未单独实现 5 s 应答超时状态显示 |
 | `NAMED_VALUE_INT STM_LINK` | NX → MK32 | 1 Hz；3.5 s 超时 | NX 报告 STM32 数据链路状态 |
 
@@ -47,15 +47,12 @@ MK32 SA 拨杆 ──无线遥控──> 天空端 S.Bus OUT ──100000 8E2─
 
 ## 4. 车辆三态
 
-推荐 NX 同时使用两种兼容表示：
-
-1. `HEARTBEAT.base_mode` 的 `MAV_MODE_FLAG_SAFETY_ARMED (0x80)` 表示已解锁。
-2. `NAMED_VALUE_INT name="VEH_STATE"` 明确报告业务三态：
+自 0.8.17 起使用有效期内的 VEH_STATE 字段判断车辆状态。Orin 机载计算机的心跳只提供链路和故障信息。HEARTBEAT 与 VEH_STATE 均需在 3.5 秒内更新。STM_LINK 如果已发送也必须保持有效且在线。图传、通道帧异常会使综合状态显示异常。
 
 | value | UI 状态 |
 |---:|---|
 | 0 | 异常 |
-| 1 | 未解锁 |
+| 1 | 待解锁 |
 | 2 | 已解锁 |
 
 收到 `HEARTBEAT.system_status >= MAV_STATE_CRITICAL (5)` 时更新为异常；当前该状态不是锁存值，后续 VEH_STATE 仍可覆盖，NX 应保证两种消息一致。NX 应从 STM32 的 SBUS/SA 判定结果读取车辆状态，不能根据 Android 按钮推测解锁状态。
@@ -79,6 +76,7 @@ START/STOP/ZERO 只作用于测厚装置，不改变车辆解锁状态。
 NX 向 MK32 转发：
 
 - `THICKNESS`、`THICK_MAX`、`THICK_MIN`、`THICK_AVG`
+- `MEAS_READY` 为可选的就绪状态，1 表示到位，0 撤销就绪。收到过此字段后，3.5 秒未刷新会暂停接纳新点。有效点还需 SF 启用、通道有效且 THICKNESS 的接收时间不早于最近一次就绪。旧端由 Orin 保证只发送探头就绪后的有效数据。
 - `MEAS_RUN`、`SCAN_SIDE`、`FAULT`、`VEH_BATT`、`SPEED`
 - `WAVE_A`、`WAVE_B` (`DEBUG_FLOAT_ARRAY`)
 - `STM_LINK=1/0`
@@ -93,9 +91,9 @@ NX 在 3.5 秒内未收到 STM32 有效数据时必须发送 `STM_LINK=0`；恢�
 python3 nx_mavlink_smoke_test.py /dev/ttyUSB0 --baud 115200 --vehicle-state locked
 ```
 
-MK32 简洁界面应显示遥控已连接、车辆未解锁；NX 下行/双向与 STM32 的详细诊断通过日志和遥测字段核对，不再分别占用主界面。若从保留的动作接口触发开始/停止/校零，NX 终端应输出对应命令及 `ACK accepted`。当前简洁 UI 未显示早期的全部控制按钮；该脚本也不发送真实 THICKNESS。
+0.8.19 在缺少车辆反馈或视频时显示红色链环。点击链环查看原因。NX 下行/双向与 STM32 的详细诊断通过日志和遥测字段核对，不再分别占用主界面。若从保留的动作接口触发开始/停止/校零，NX 终端应输出对应命令及 `ACK accepted`。当前简洁 UI 未显示早期的全部控制按钮；该脚本也不发送真实 THICKNESS。
 
-断开 NX 下行后，顶栏连接状态应在约 3.5 秒后显示未连接。STM_LINK 当前还可能被其他业务值的接收刷新覆盖，不能把其显示作为独立硬件安全判据，详见开发文档。
+断开 NX 下行后，心跳或车辆反馈达到 3.5 秒未刷新时链环应为红色。收到过 STM_LINK 时，客户端单独核对该字段的时间戳和在线值。其他业务值不能代替 STM_LINK 刷新。绿色链环也不代表车辆已解锁。
 
 ## 8. 真机检查
 

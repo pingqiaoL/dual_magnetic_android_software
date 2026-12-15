@@ -36,6 +36,11 @@ public final class DemoTelemetrySource implements TelemetrySource {
         executor.scheduleAtFixedRate(() -> {
             tick++;
             if (automaticWaveTest) {
+                // Local render exercise only; no serial port or lamp output.
+                listener.onChannels(tick < 2 ? 0 : tick < 18 ? 1 : tick < 38 ? 2 : 0,
+                        android.os.SystemClock.elapsedRealtime());
+            }
+            if (automaticWaveTest) {
                 measurementRunning = (tick >= 2 && tick < 18) || (tick >= 22 && tick < 38);
             }
             float settling = (float) (5.0 * Math.sin(tick * 0.72) + 1.8 * Math.sin(tick * 1.91));
